@@ -30,6 +30,8 @@ async function main() {
         ),
       ),
     );
+    const resIdx = args.indexOf("--res");
+    if (resIdx >= 0) process.env.BENCH_RES = args[resIdx + 1];
     const outIdx = args.indexOf("--out");
     const here = fileURLToPath(import.meta.url);
     const alias = pathToFileURL(

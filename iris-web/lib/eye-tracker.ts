@@ -1,6 +1,6 @@
 import { findGlint, PRECISION_CROP } from "./camera-scan";
 import { findIris, type GreyFrame, type IrisFound, type IrisGuess } from "./eye-search";
-import { fitEye, type Circle } from "./pupil-fit";
+import { fitEye, whiteIsBounded, type Circle } from "./pupil-fit";
 
 export type FrameSource = {
   width: number;
@@ -69,11 +69,25 @@ export function readEye(src: FrameSource, iris: IrisGuess, face: FaceEye | null,
   };
 }
 
+// A dark iris next to dark lashes, or the whole eye opening against brighter skin, can look like an iris to the
+// quick search. A real iris has the white of the eye beside it, so before locking on, a candidate must show it.
+const WHITE_SPAN = 2.8;
+const WHITE_CROP = 160;
+
+export function hasWhiteBeside(src: FrameSource, c: IrisGuess) {
+  const half = c.r * WHITE_SPAN;
+  const img = src.crop(c.x, c.y, half, WHITE_CROP);
+  if (!img) return false;
+  const k = WHITE_CROP / (2 * half);
+  return whiteIsBounded(img, { x: WHITE_CROP / 2, y: WHITE_CROP / 2, r: c.r * k });
+}
+
 export const LOCK_MS = 1500;
 const ROUGH_LOCK_MS = 400;
 const RECORDING_SIZE_TOLERANCE = 0.12;
 const HOLD_LOST_MS = 600;
 const FACE_REACH = 5;
+const MODEL_SIZE_TOLERANCE = 0.35;
 
 type Lock = IrisFound & { at: number; fitted: boolean };
 
@@ -111,6 +125,10 @@ export class EyeTracker {
       if (d > Math.max(faceSeen.r * FACE_REACH, face?.eyeWidth ?? 0)) return false;
       return !avoid || d <= Math.hypot(c.x - avoid.x, c.y - avoid.y);
     };
+    // The face model's iris is close to the true size and place, so when it is seen, a candidate that is much
+    // bigger or off to one side (the whole eye opening, or the lid) is not the iris.
+    const likeModel = (c: IrisGuess) =>
+      !faceSeen || (Math.abs(c.r / faceSeen.r - 1) <= MODEL_SIZE_TOLERANCE && Math.hypot(c.x - faceSeen.x, c.y - faceSeen.y) <= faceSeen.r * 0.6);
     const lock = this.lock && onFace(this.lock) ? this.lock : null;
     const lost = recording && !!lock?.fitted && ts - this.fittedAt > HOLD_LOST_MS;
     const fresh = lock && !lost && ts - lock.at < (lock.fitted ? LOCK_MS : ROUGH_LOCK_MS) ? lock : null;
@@ -141,12 +159,14 @@ export class EyeTracker {
         if (f && onFace(f) && !candidates.some((c) => Math.hypot(c.x - f.x, c.y - f.y) < c.r * 0.3)) candidates.push(f);
       }
     }
-    if (model && model.r >= 3 && !candidates.length) candidates.push({ ...model, score: 0 });
     candidates.sort((a, b) => b.score - a.score);
+    // The face model's own iris is always worth a precise fit: the quick search can be pulled toward dark lids.
+    if (model && model.r >= 3 && !candidates.slice(0, 2).some((c) => Math.hypot(c.x - model.x, c.y - model.y) < model.r * 0.3)) candidates.splice(Math.min(2, candidates.length), 0, { ...model, score: 0 });
     let rough: { reading: EyeReading; at: IrisFound } | null = null;
     for (const c of candidates.slice(0, 3)) {
       if (fresh?.fitted && Math.hypot(c.x - fresh.x, c.y - fresh.y) > fresh.r * 0.35) continue;
       const where = hold ? { x: c.x, y: c.y, r: hold } : c;
+      if (!recording && (!likeModel(where) || !hasWhiteBeside(src, where))) continue;
       const reading = readEye(src, where, faceFor(where), !recording, tolerance);
       if (reading?.irisFitted) return keep(reading, c.score);
       if (reading && !rough) rough = { reading, at: { ...where, score: c.score } };

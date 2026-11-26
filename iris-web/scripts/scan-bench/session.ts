@@ -97,12 +97,16 @@ export function randomPerson(rng: () => number, seed: number, force?: Partial<{ 
   return { person, truth };
 }
 
+// BENCH_RES picks the camera's short side (e.g. 480, 720, 1080). The face stays at the same distance, so a
+// lower-resolution camera sees fewer pixels per millimetre.
+const RES = Number(process.env.BENCH_RES) || 1080;
+
 export function randomConditions(rng: () => number, force?: Partial<Conditions>): Conditions {
   const c: Conditions = {
-    frameW: 1080,
-    frameH: 1920,
+    frameW: RES,
+    frameH: Math.round((RES * 16) / 9),
     fps: pick(rng, [[30, 75], [24, 15], [15, 10]]),
-    pxPerMm: uniform(rng, 7.5, 14),
+    pxPerMm: uniform(rng, 7.5, 14) * (RES / 1080),
     noise: uniform(rng, 1.5, 6),
     blurMm: rng() < 0.6 ? uniform(rng, 0.05, 0.2) : uniform(rng, 0.2, 0.5),
     ambient: uniform(rng, 0.25, 1.4),
@@ -112,6 +116,7 @@ export function randomConditions(rng: () => number, force?: Partial<Conditions>)
     driftPx: uniform(rng, 0, 8),
     blinks: uniform(rng, 0, 0.8),
     flashBlink: 0.12,
+    lag: uniform(rng, 0.05, 0.25),
   };
   return { ...c, ...force };
 }
@@ -209,7 +214,7 @@ export function runScan(seed: number, opts: { person?: Person; truth?: Truth; co
       const reading = tracker.track(cam, { model: null, face: null, ring: ring.search, ts: t * 1000, recording: false });
       opts.hook?.({ eye, phase: "align", t, cam, reading });
       const second = eye !== EYE_ORDER[0];
-      const checks = { ...frameChecks(reading, second ? firstIris : null), steady: steadiness.update(t, reading) };
+      const checks = { ...frameChecks(reading, second ? firstIris : null, { w: cond.frameW, h: cond.frameH }), steady: steadiness.update(t, reading) };
       checks.sharp = stability.update(t, reading) && checks.sharp;
       screen = nextScreenLight(screen, reading?.light ?? null, second);
       const dir = checks.distance === "far" || checks.distance === "close" ? checks.distance : null;
@@ -257,11 +262,13 @@ export function runScan(seed: number, opts: { person?: Person; truth?: Truth; co
     while (rt < EYE_PROTOCOL.duration) {
       const step = dt();
       rt += step;
-      const flash = rt >= stim.onset && rt < stim.offset;
+      // The screen and camera pipeline delay what the app sees: a frame arriving at rt shows the eye at rt - lag.
+      const seen = rt - cond.lag;
+      const flash = seen >= stim.onset && seen < stim.offset;
       const light = lightOf(screen, flash);
       exposure(light, step);
       const pos = place(t0 + rt, 1);
-      const pupilMm = pupilDiameter(person, amp, rt, stim.onset, stim.offset);
+      const pupilMm = pupilDiameter(person, amp, seen, stim.onset, stim.offset);
       const blink = blinkAt(rt, blinks);
       cam.setState({ t: rt, frame: frame++, ...pos, pupilMm, blink, light, gain, flash, frameLight: screen, haze: person.haze[eye] });
       const reading = tracker.track(cam, { model: null, face: null, ring: ring.search, ts: (t0 + rt) * 1000, recording: true });
@@ -269,7 +276,7 @@ export function runScan(seed: number, opts: { person?: Person; truth?: Truth; co
       recordFrame(state, rt, reading, IMAGE_SIDE[eye]);
       if (reading && Number.isFinite(reading.pupilR)) measured++;
       const side = IMAGE_SIDE[eye];
-      ideal[eye].push({ t: rt, open: blink < 0.5, [side]: { pupilPx: (pupilMm / 2) * pos.ppm, irisPx: IRIS_RADIUS_MM * pos.ppm, contrast: 100 } });
+      ideal[eye].push({ t: seen, open: blink < 0.5, [side]: { pupilPx: (pupilMm / 2) * pos.ppm, irisPx: IRIS_RADIUS_MM * pos.ppm, contrast: 100 } });
     }
     state.rec.screen = screen;
     recordings[eye] = state.rec;

@@ -135,7 +135,22 @@ function valueAt(series: { t: number; r: number }[], t: number) {
   return best ? best.r : null;
 }
 
-function analyseStimulus(series: { t: number; r: number }[], s: Stimulus): StimulusMetrics | null {
+// The app asks for the flash at s.onset, but the screen shows it a frame or two later, and the camera then
+// takes a phone-dependent 50–250 ms to deliver that frame. Sample times are when frames arrive, so the pupil's
+// delay is timed from the first frame where the camera saw the eye brighten. Without a clear jump in
+// brightness, the requested onset is used.
+export function seenOnset(samples: Sample[], s: Stimulus): number {
+  const lightIn = (a: number, b: number) => samples.filter((p) => p.light !== undefined && p.t >= a && p.t < b).map((p) => p.light!);
+  const before = median(lightIn(s.onset - 0.8, s.onset));
+  const during = median(lightIn(s.onset + 0.35, s.offset));
+  if (!Number.isFinite(before) || !Number.isFinite(during) || during - before < Math.max(6, before * 0.08)) return s.onset;
+  const half = before + (during - before) / 2;
+  const seen = samples.find((p) => p.light !== undefined && p.t >= s.onset && p.t <= s.onset + 0.4 && p.light >= half);
+  return seen ? seen.t : s.onset;
+}
+
+function analyseStimulus(series: { t: number; r: number }[], stimulus: Stimulus, seen = stimulus.onset): StimulusMetrics | null {
+  const s = { ...stimulus, onset: seen, offset: stimulus.offset + (seen - stimulus.onset) };
   const baseline = median(series.filter((p) => p.t >= s.onset - 1.0 && p.t < s.onset).map((p) => p.r));
   const window = series.filter((p) => p.t >= s.onset && p.t <= s.onset + 2.2);
   if (!Number.isFinite(baseline) || window.length < 10) return null;
@@ -197,7 +212,7 @@ export function analyse(samples: Sample[], protocol: Protocol): Analysis {
 
   const series = smooth(resample(dropOutliers(raw), protocol.duration));
   const perStimulus = protocol.stimuli
-    .map((s) => analyseStimulus(series, s))
+    .map((s) => analyseStimulus(series, s, seenOnset(samples, s)))
     .filter((m): m is StimulusMetrics => m !== null);
 
   const main = perStimulus[0];

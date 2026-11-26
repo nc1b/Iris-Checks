@@ -61,6 +61,9 @@ export type FindOptions = {
   scratch?: HTMLCanvasElement;
   region?: Box | null;
   faceModel?: boolean;
+  // Keep `near` if it still looks like an iris, and only search the whole frame if not. Much cheaper, for live
+  // video; the caller should still ask for a full search now and then to follow small movements.
+  follow?: boolean;
 };
 
 function faceBox(lm: { x: number; y: number }[]) {
@@ -146,6 +149,8 @@ export function findEye(source: Source, opts: FindOptions = {}): EyeFound | null
     };
     // A fresh search each time stops the circle creeping from frame to frame. The last position is only a
     // fallback, allowed to change size a little, for frames where the fresh search misses.
+    // Following only checks the eye is still where it was: re-fitting the circle every frame lets it creep.
+    if (opts.follow && near && looksLikeIris(source, near)) return { r: near.r, found: { method: "iris-search" as const, iris: near, corners: null, openness: null } };
     const fresh = verified(findEyeCircles(g, { rMin: canvas.width * 0.05, rMax: canvas.width * 0.3 }).iris);
     if (fresh && (!near || Math.hypot(fresh.found.iris.x - near.x, fresh.found.iris.y - near.y) < near.r * 1.5)) return fresh;
     return (near && verified(around(near, TRACK_SPREAD))) || fresh;

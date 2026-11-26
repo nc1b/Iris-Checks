@@ -1,7 +1,7 @@
 "use client";
 
 import { useAuth } from "@clerk/nextjs";
-import type { FaceLandmarker } from "@mediapipe/tasks-vision";
+import type { FaceLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
 import { ArrowLeft, Camera, Check, CircleDashed, Hand, Loader2, RotateCcw, Save, Volume2, VolumeX, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -15,6 +15,7 @@ import {
   EYE_PROTOCOL,
   FLASH_DARK_TOP,
   frameChecks,
+  irisWindow,
   IMAGE_SIDE,
   LIGHT,
   LineUpHold,
@@ -27,6 +28,7 @@ import {
   recordFrame,
   SCREEN_LIGHT,
   Steadiness,
+  Throttled,
   type CameraScanResult,
   type EyeRecording,
   type ImageSide,
@@ -54,9 +56,10 @@ const MEDIAPIPE_VERSION = "1.1.1";
 const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`;
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
-const FAR_IRIS_PX = 11;
 const MANUAL_START_MS = 6000;
 const TRACK_WINDOW = 30;
+const FACE_REUSE_MS = 700;
+const FACE_MAX_GAP_MS = 500;
 const RING = { x: 0.5, y: 0.22, radius: 0.18 };
 const IRIS_IN_RING = 0.4;
 
@@ -284,6 +287,7 @@ export function CameraScan() {
       steadyRef.current.reset();
       stableRef.current.reset();
       trackerRef.current.reset();
+      faceRef.current.reset();
       otherSeenRef.current = 0;
       trackRef.current = [];
       pupilMmRef.current = null;
@@ -373,6 +377,8 @@ export function CameraScan() {
     );
   }, [clearTimers, say]);
 
+  const faceRef = useRef(new Throttled<NormalizedLandmark[] | undefined>(FACE_REUSE_MS, FACE_MAX_GAP_MS));
+
   const frame = useCallback(() => {
     const video = videoRef.current;
     const landmarker = landmarkerRef.current;
@@ -384,8 +390,10 @@ export function CameraScan() {
       let ts = performance.now();
       if (ts <= lastTsRef.current) ts = lastTsRef.current + 1;
       lastTsRef.current = ts;
-      const lm = landmarker.detectForVideo(video, ts).faceLandmarks?.[0];
       const current = phaseRef.current;
+      // The face model is the slowest step (10 ms on a fast phone, 150 ms or more without a GPU) and the iris
+      // tracker can follow a locked eye on its own, so the model runs on a time budget and not while recording.
+      const lm = current === "recording" ? faceRef.current.last(ts) : faceRef.current.run(ts, () => landmarker.detectForVideo(video, ts).faceLandmarks?.[0]);
       const targetEye = recordingRef.current?.eye ?? eyeRef.current;
       const targetSide = IMAGE_SIDE[targetEye];
       const has = !!lm && lm.length >= 478;
@@ -415,7 +423,7 @@ export function CameraScan() {
         const other = has ? readEye(src, landmarkIris(lm, otherSide, vw, vh), faceEye(lm, otherSide, vw, vh), false) : null;
         const second = targetEye !== EYE_ORDER[0];
         const match = second ? (firstEyeRef.current?.irisR ?? null) : null;
-        const checks = frameChecks(target, match);
+        const checks = frameChecks(target, match, { w: vw, h: vh });
         const steady = steadyRef.current.update(ts / 1000, target);
         const sharp = stableRef.current.update(ts / 1000, target) && checks.sharp;
         const otherVisible = !!other && other.ear >= 0.15 && Number.isFinite(other.pupilR) && other.contrast >= CLOSE_UP.minContrast && other.coverage >= CLOSE_UP.minCoverage;
@@ -431,14 +439,15 @@ export function CameraScan() {
         screenRef.current = nextScreenLight(screenRef.current, lightLevel, second);
 
         const irisR = target?.irisR ?? 0;
-        const nearEnough = match ? match * (1 - MATCH_DISTANCE) : CLOSE_UP.minIrisPx;
+        const size = irisWindow(vw, vh);
+        const nearEnough = match ? match * (1 - MATCH_DISTANCE) : size.min;
         const next: Align = {
           found: !!target,
           centered: !!target && inRing(target, vw, vh, overlayRef.current),
           distance: checks.distance,
           matching: match !== null,
           pupilUnseen: false,
-          closeness: Math.min(1, Math.max(0, (irisR - FAR_IRIS_PX) / (nearEnough - FAR_IRIS_PX))),
+          closeness: Math.min(1, Math.max(0, (irisR - size.far) / (nearEnough - size.far))),
           open: checks.open,
           sharp,
           covered: otherSeenRef.current < CLOSE_UP.uncoveredFrames,
@@ -461,7 +470,7 @@ export function CameraScan() {
             if (canvas) eyePhotosRef.current[targetEye] = { canvas, score, at: ts };
           }
         }
-        next.hold = Math.min(1, holdRef.current.frames / CLOSE_UP.holdFrames);
+        next.hold = holdRef.current.progress;
         drawOverlay(target, other, good, vw, vh);
         if (debug && frameCountRef.current % 2 === 0) drawDebug(debugRef.current, target);
         if (++frameCountRef.current % 3 === 0 || good !== (align.hold > 0)) {
@@ -663,7 +672,7 @@ export function CameraScan() {
                 <Chip ok={align.covered} label={`${cap(other)} eye covered`} />
                 <Chip ok={align.steady} label="Steady" />
               </div>
-              <div className="mt-3 flex items-center justify-between rounded-xl bg-white/5 px-3 py-2 text-xs tabular-nums ring-1 ring-white/10">
+              <div className="mt-3 flex items-center justify-between rounded-xl bg-white/5 px-3 py-2 text-xs tabular-nums ring-1 ring-white/10 [@media(max-height:700px)]:hidden">
                 <span className="text-white/60">Pupil</span>
                 <span className="font-semibold">{align.pupilMm === null ? "–" : `${align.pupilMm.toFixed(2)} mm`}</span>
                 <span className="text-white/60">Tracking</span>
@@ -830,14 +839,14 @@ function Chip({ ok, label }: { ok: boolean; label: string }) {
 
 function BottomSheet({ eyebrow, title, body, icon, children }: { eyebrow: string; title: string; body: string; icon?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <div className="absolute inset-x-3 bottom-3 rounded-3xl border border-white/10 bg-black/60 p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] backdrop-blur-xl">
+    <div className="absolute inset-x-3 bottom-3 rounded-3xl border border-white/10 bg-black/60 p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] backdrop-blur-xl [@media(max-height:700px)]:p-3">
       <p className="text-[11px] font-medium uppercase tracking-widest text-white/60">{eyebrow}</p>
       <h2 className="mt-1 flex items-center gap-2 text-xl font-semibold">
         {icon}
         {title}
       </h2>
-      <p className="mt-1 text-sm text-white/70">{body}</p>
-      <div className="mt-4">{children}</div>
+      <p className="mt-1 text-sm text-white/70 [@media(max-height:700px)]:hidden">{body}</p>
+      <div className="mt-4 [@media(max-height:700px)]:mt-2">{children}</div>
     </div>
   );
 }

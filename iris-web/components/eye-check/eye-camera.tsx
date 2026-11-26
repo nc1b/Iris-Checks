@@ -47,6 +47,7 @@ const EXPOSURE_STEP_MS = 900;
 const EYE_EVERY = 2;
 const EYE_MISSES = 2;
 const EYE_MAX_AGE_MS = 3000;
+const FULL_SEARCH_EVERY = 4;
 
 type CapabilitiesPlus = MediaTrackCapabilities & {
   zoom?: { min: number; max: number; step?: number };
@@ -106,6 +107,7 @@ export function EyeCamera({
   const eyeFresh = (now: number) => !!eyeRef.current && now - eyeRef.current.at < EYE_MAX_AGE_MS;
   const eyeScratch = useRef<HTMLCanvasElement | null>(null);
   const tickCount = useRef(0);
+  const measureCount = useRef(0);
   const [coach, setCoach] = useState<Coach | null>(null);
   const [resolution, setResolution] = useState<string>("");
   const [attempt, setAttempt] = useState(0);
@@ -273,7 +275,8 @@ export function EyeCamera({
       if (++tickCount.current % (locked ? EYE_EVERY : EYE_EVERY * 2) === 0) {
         eyeScratch.current ??= document.createElement("canvas");
         const last = locked ? eyeRef.current!.m.iris : null;
-        const m = measureEye(video, { near: last, scratch: eyeScratch.current, region: g, faceModel: false });
+        const follow = !!last && ++measureCount.current % FULL_SEARCH_EVERY !== 0;
+        const m = measureEye(video, { near: last, follow, scratch: eyeScratch.current, region: g, faceModel: false });
         const inside = m && m.iris.x > g.x && m.iris.x < g.x + g.w && m.iris.y > g.y && m.iris.y < g.y + g.h;
         if (inside) eyeRef.current = { m, at: now, misses: 0 };
         else if (eyeRef.current) eyeRef.current = eyeRef.current.misses + 1 >= EYE_MISSES || !locked ? null : { ...eyeRef.current, misses: eyeRef.current.misses + 1 };

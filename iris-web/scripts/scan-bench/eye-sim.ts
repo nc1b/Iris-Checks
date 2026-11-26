@@ -49,6 +49,7 @@ export type Conditions = {
   driftPx: number;
   blinks: number;
   flashBlink: number;
+  lag: number;
 };
 
 export type EyeState = {

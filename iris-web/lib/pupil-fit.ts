@@ -444,7 +444,12 @@ function measureHazeFit(P: Planes, iris: Circle, pupil: Circle | null): number |
   const middle = ringSamples(P, P.luma, c.x, c.y, 0, r, RAY_DIRS, 4);
   if (middle.length < 12) return null;
   const level = quantile(middle, 0.3);
-  const haze = Math.min(1, Math.max(0, level / white));
+  // Cameras never record true black: sensor noise, lens flare and the screen's own light lift every dark area.
+  // So greyness is measured from the darkest part of the iris area (a clear pupil, or the darkest iris
+  // tissue) up to the white of the eye, not from zero. A clear pupil then reads near 0 at any exposure.
+  const black = Math.min(level, quantile(ringSamples(P, P.luma, iris.x, iris.y, 0, iris.r * 0.95, RAY_DIRS, 8), 0.02));
+  const haze = white - black > 20 ? Math.min(1, Math.max(0, (level - black) / (white - black))) : null;
+  if (haze === null) return null;
   const tissue = quantile(ringSamples(P, P.luma, iris.x, iris.y, iris.r * 0.55, iris.r * 0.85, SIDE_DIRS), 0.5);
   if (!Number.isFinite(tissue) || haze <= CLEAR_PUPIL) return haze;
   const apart = Math.abs(level - tissue) >= Math.max(PUPIL_APART.levels, tissue * PUPIL_APART.fraction);

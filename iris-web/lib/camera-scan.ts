@@ -27,7 +27,7 @@ export const CLOSE_UP = {
   uncoveredFrames: 6,
   maxJump: 0.3,
   maxDrift: 0.15,
-  holdFrames: 24,
+  holdSeconds: 0.8,
   pupilWaitSeconds: 2.5,
 };
 
@@ -114,9 +114,22 @@ export function nextScreenLight(level: number, light: number | null, hold = fals
 
 export const MATCH_DISTANCE = 0.1;
 
-export function frameChecks(target: EyeReading | null, match: number | null = null) {
-  const min = match ? Math.max(CLOSE_UP.minIrisPx, match * (1 - MATCH_DISTANCE)) : CLOSE_UP.minIrisPx;
-  const max = match ? Math.min(CLOSE_UP.maxIrisPx, match * (1 + MATCH_DISTANCE)) : CLOSE_UP.maxIrisPx;
+// CLOSE_UP's iris sizes are for a 1080p camera. Phones give 720p, 1080p or more, and the eye should be the
+// same distance from the phone whatever the camera, so the sizes scale with the frame's short side. Below
+// MIN_IRIS_PX the pupil is too few pixels to time its reflex, whatever the camera.
+export const MIN_IRIS_PX = 16;
+export const REFERENCE_SHORT_SIDE = 1080;
+
+export function irisWindow(frameW: number, frameH: number) {
+  const k = Math.min(frameW, frameH) / REFERENCE_SHORT_SIDE || 1;
+  const min = Math.max(MIN_IRIS_PX, CLOSE_UP.minIrisPx * k);
+  return { min, max: Math.max(min * 2.5, CLOSE_UP.maxIrisPx * k), far: min * (11 / CLOSE_UP.minIrisPx) };
+}
+
+export function frameChecks(target: EyeReading | null, match: number | null = null, frame: { w: number; h: number } = { w: REFERENCE_SHORT_SIDE, h: REFERENCE_SHORT_SIDE }) {
+  const size = irisWindow(frame.w, frame.h);
+  const min = match ? Math.max(size.min, match * (1 - MATCH_DISTANCE)) : size.min;
+  const max = match ? Math.min(size.max, match * (1 + MATCH_DISTANCE)) : size.max;
   return {
     sharp: !!target && Number.isFinite(target.pupilR) && target.contrast >= CLOSE_UP.minContrast && target.coverage >= CLOSE_UP.minCoverage,
     distance: !target ? null : target.irisR < min ? ("far" as const) : target.irisR > max ? ("close" as const) : ("ok" as const),
@@ -138,10 +151,11 @@ export class Steadiness {
     }
     const h = this.history;
     h.push({ t, x: target.cx, y: target.cy });
-    while (h.length > 1 && t - h[0].t > 0.4) h.shift();
-    const older = h.filter((p) => t - p.t > 0.2);
-    const newer = h.filter((p) => t - p.t <= 0.2);
-    if (older.length < 2 || newer.length < 2) return false;
+    // About 0.4 s of positions, stretched up to 1.2 s on slow phones so there are at least four to compare.
+    while (h.length > 1 && t - h[0].t > 0.4 && (h.length > 4 || t - h[0].t > 1.2)) h.shift();
+    if (h.length < 4) return false;
+    const older = h.slice(0, h.length >> 1);
+    const newer = h.slice(h.length >> 1);
     const avg = (ps: { x: number; y: number }[]) => ({ x: ps.reduce((a, p) => a + p.x, 0) / ps.length, y: ps.reduce((a, p) => a + p.y, 0) / ps.length });
     const a = avg(older);
     const b = avg(newer);
@@ -152,7 +166,42 @@ export class Steadiness {
   }
 }
 
-export const PUPIL_STABLE = { window: 0.6, minReadings: 5, maxSpread: 0.15 };
+// Runs a slow step at most about a third of the time: after a run that took d ms, it waits 2d (up to maxGap)
+// before running again, and hands back the last result in between while it is younger than reuse ms.
+export class Throttled<T> {
+  private value: T | undefined;
+  private at = -Infinity;
+  private gap = 0;
+  private readonly reuse: number;
+  private readonly maxGap: number;
+
+  constructor(reuse: number, maxGap: number) {
+    this.reuse = reuse;
+    this.maxGap = maxGap;
+  }
+
+  reset() {
+    this.value = undefined;
+    this.at = -Infinity;
+    this.gap = 0;
+  }
+
+  last(now: number): T | undefined {
+    return now - this.at < this.reuse ? this.value : undefined;
+  }
+
+  run(now: number, step: () => T): T | undefined {
+    if (now - this.at < this.gap) return this.last(now);
+    const started = performance.now();
+    this.value = step();
+    this.at = now;
+    this.gap = Math.min(this.maxGap, (performance.now() - started) * 2);
+    return this.value;
+  }
+}
+
+// The window holds at least 0.6 s of readings, stretching up to 1.5 s on slow phones so it still has five.
+export const PUPIL_STABLE = { window: 0.6, maxWindow: 1.5, minReadings: 5, maxSpread: 0.15 };
 
 export class PupilStability {
   private history: { t: number; ratio: number }[] = [];
@@ -163,7 +212,7 @@ export class PupilStability {
 
   update(t: number, target: EyeReading | null) {
     const h = this.history;
-    while (h.length && t - h[0].t > PUPIL_STABLE.window) h.shift();
+    while (h.length && t - h[0].t > PUPIL_STABLE.window && (h.length > PUPIL_STABLE.minReadings || t - h[0].t > PUPIL_STABLE.maxWindow)) h.shift();
     if (!target || !Number.isFinite(target.pupilR) || !(target.irisR > 0)) return false;
     const ratio = target.pupilR / target.irisR;
     h.push({ t, ratio });
@@ -178,12 +227,12 @@ export function recordedIrisPx(rec: EyeRecording, side: ImageSide) {
 }
 
 export class LineUpHold {
-  frames = 0;
+  private held = 0;
   private unseen = 0;
   private last: number | null = null;
 
   reset() {
-    this.frames = 0;
+    this.held = 0;
     this.unseen = 0;
     this.last = null;
   }
@@ -196,7 +245,8 @@ export class LineUpHold {
     else if (!ready) this.unseen = Math.max(0, this.unseen - dt * 0.5);
     const unseen = this.pupilUnseen();
     const good = ready && (f.sharp || unseen);
-    this.frames = good ? this.frames + 1 : Math.max(0, this.frames - (unseen ? 1 : 3));
+    // Counted in seconds, not frames, so the hold takes as long on a 10 fps phone as on a 30 fps one.
+    this.held = good ? this.held + dt : Math.max(0, this.held - dt * (unseen ? 1 : 3));
     return good;
   }
 
@@ -205,7 +255,11 @@ export class LineUpHold {
   }
 
   get done() {
-    return this.frames >= CLOSE_UP.holdFrames;
+    return this.held >= CLOSE_UP.holdSeconds;
+  }
+
+  get progress() {
+    return Math.min(1, this.held / CLOSE_UP.holdSeconds);
   }
 }
 
@@ -250,12 +304,16 @@ const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
 export function analyseEye(rec: EyeRecording | null): EyeResult | null {
   if (!rec || rec.samples.length === 0) return null;
   const analysis = analyse(rec.samples, EYE_PROTOCOL);
-  const usable = analysis.quality.ok && analysis.quality.validFraction >= MIN_VALID_FRACTION && analysis.perStimulus.length > 0;
+  const haze = rec.haze.length >= MIN_HAZE_FRAMES ? median(rec.haze) : null;
+  // A grey pupil (a cloudy lens) hides its own edge, so its reaction to the flash can't be timed reliably and
+  // would make a healthy eye look weaker than the other. Its reflex numbers are left out; the haze still counts.
+  const cloudy = haze !== null && haze >= HAZE.borderline;
+  const usable = !cloudy && analysis.quality.ok && analysis.quality.validFraction >= MIN_VALID_FRACTION && analysis.perStimulus.length > 0;
   return {
     analysis,
     usable,
     restingMm: usable && analysis.metrics.restingRatio !== null ? analysis.metrics.restingRatio * IRIS_DIAMETER_MM : null,
-    haze: rec.haze.length >= MIN_HAZE_FRAMES ? median(rec.haze) : null,
+    haze,
   };
 }
 
