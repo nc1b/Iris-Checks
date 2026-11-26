@@ -14,11 +14,11 @@ export type PhotoState =
 const pct = (v: number) => `${Math.round(v * 100)}%`;
 const SHOWN: PhotoCondition[] = ["cataract"];
 
-export function PhotoMatch({ photo }: { photo: PhotoState }) {
+export function PhotoMatch({ photo, single = false, flagLabel = "Worth a check" }: { photo: PhotoState; single?: boolean; flagLabel?: string }) {
   if (photo.status === "none") {
     return (
       <section className="mt-4 rounded-2xl border border-dashed p-4 text-sm text-muted-foreground">
-        No clear close-up of either eye was captured, so the photo match was skipped.
+        {single ? "The photo wasn't clear enough for a close-up of the eye, so the photo match was skipped." : "No clear close-up of either eye was captured, so the photo match was skipped."}
       </section>
     );
   }
@@ -38,7 +38,7 @@ export function PhotoMatch({ photo }: { photo: PhotoState }) {
     <section className="mt-4 rounded-2xl border bg-card p-4">
       <h2 className="font-semibold">Photo match</h2>
       <p className="mt-1 text-sm text-muted-foreground">
-        A close-up of each eye, compared on our server with {data.referenceCount.toLocaleString()} labelled front-of-eye photos, to look for a cloudy lens. Only a numeric
+        {single ? "A close-up of the eye" : "A close-up of each eye"}, compared on our server with {data.referenceCount.toLocaleString()} labelled front-of-eye photos, to look for a cloudy lens. Only a numeric
         fingerprint was sent, never the photo.
       </p>
       <div className="mt-4 grid gap-3 md:grid-cols-2">
@@ -58,7 +58,7 @@ export function PhotoMatch({ photo }: { photo: PhotoState }) {
                     !m.usable ? "border-dashed text-muted-foreground" : flagged.length ? "border-foreground bg-foreground text-background" : "",
                   )}
                 >
-                  {!m.usable ? "Unclear photo" : flagged.length ? "Worth a check" : "Looks typical"}
+                  {!m.usable ? "Unclear photo" : flagged.length ? flagLabel : "Looks typical"}
                 </span>
               </div>
               {!m.usable ? (

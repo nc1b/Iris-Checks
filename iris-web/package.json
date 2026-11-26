@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node --test --import ./scripts/scan-bench/alias.mjs \"tests/*.test.ts\""
   },
   "dependencies": {
     "@clerk/nextjs": "^7.9.19",

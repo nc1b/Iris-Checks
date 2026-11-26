@@ -45,7 +45,8 @@ const BEST_WINDOW_MS = 1500;
 const AUTO_TICKS = 10;
 const EXPOSURE_STEP_MS = 900;
 const EYE_EVERY = 2;
-const EYE_STALE_MS = 900;
+const EYE_MISSES = 2;
+const EYE_MAX_AGE_MS = 3000;
 
 type CapabilitiesPlus = MediaTrackCapabilities & {
   zoom?: { min: number; max: number; step?: number };
@@ -101,7 +102,8 @@ export function EyeCamera({
   const best = useRef<Best | null>(null);
   const framesSeen = useRef<number[]>([]);
   const [eye, setEye] = useState<LiveEye | null>(null);
-  const eyeRef = useRef<{ m: EyeMeasure; at: number } | null>(null);
+  const eyeRef = useRef<{ m: EyeMeasure; at: number; misses: number } | null>(null);
+  const eyeFresh = (now: number) => !!eyeRef.current && now - eyeRef.current.at < EYE_MAX_AGE_MS;
   const eyeScratch = useRef<HTMLCanvasElement | null>(null);
   const tickCount = useRef(0);
   const [coach, setCoach] = useState<Coach | null>(null);
@@ -239,7 +241,7 @@ export function EyeCamera({
     setAutoHold(0);
     if (torchOn) void setTorch(false);
     navigator.vibrate?.(30);
-    const seen = eyeRef.current && now - eyeRef.current.at < EYE_STALE_MS ? eyeRef.current.m.iris : null;
+    const seen = eyeFresh(now) ? eyeRef.current!.m.iris : null;
     onCapture(photoFromFrame(frame, burst, seen));
   }, [mirrored, onCapture, setTorch, torchOn]);
 
@@ -267,17 +269,17 @@ export function EyeCamera({
       setLive({ ...quality, motion, steady });
 
       const g = viewToVideo(guideRect(view.clientWidth, view.clientHeight), view.clientWidth, view.clientHeight, video.videoWidth, video.videoHeight, mirrored);
-      const locked = !!eyeRef.current && now - eyeRef.current.at < EYE_STALE_MS;
+      const locked = eyeFresh(now);
       if (++tickCount.current % (locked ? EYE_EVERY : EYE_EVERY * 2) === 0) {
         eyeScratch.current ??= document.createElement("canvas");
         const last = locked ? eyeRef.current!.m.iris : null;
         const m = measureEye(video, { near: last, scratch: eyeScratch.current, region: g, faceModel: false });
         const inside = m && m.iris.x > g.x && m.iris.x < g.x + g.w && m.iris.y > g.y && m.iris.y < g.y + g.h;
-        if (inside) eyeRef.current = { m, at: now };
-        else if (eyeRef.current && now - eyeRef.current.at > EYE_STALE_MS) eyeRef.current = null;
+        if (inside) eyeRef.current = { m, at: now, misses: 0 };
+        else if (eyeRef.current) eyeRef.current = eyeRef.current.misses + 1 >= EYE_MISSES || !locked ? null : { ...eyeRef.current, misses: eyeRef.current.misses + 1 };
         setEye(eyeRef.current ? { m: eyeRef.current.m, videoW: video.videoWidth, videoH: video.videoHeight, viewW: view.clientWidth, viewH: view.clientHeight } : null);
       }
-      const eyeSeen = !!eyeRef.current && now - eyeRef.current.at < EYE_STALE_MS;
+      const eyeSeen = eyeFresh(now);
 
       framesSeen.current = [...framesSeen.current.filter((t) => now - t < BEST_WINDOW_MS + BURST_MS), now];
       const score = quality.sharpness * (steady ? 1 : 0.5) * (quality.issues.includes("too_dark") || quality.issues.includes("glare") ? 0.6 : 1);
@@ -451,34 +453,36 @@ export function EyeCamera({
       </div>
 
       <div className="space-y-3 px-4 pb-6 pt-3" style={{ paddingBottom: "max(1.5rem, env(safe-area-inset-bottom))" }}>
-        <div className="flex flex-wrap justify-center gap-2 text-xs" aria-live="polite">
+        <div className="grid grid-cols-2 gap-2 text-xs" aria-live="polite">
           <Chip ok={live ? !live.issues.some((i) => i === "too_dark" || i === "too_bright" || i === "glare") : null}>{hint.light}</Chip>
           <Chip ok={live ? !live.issues.includes("blur") : null}>{hint.sharp}</Chip>
           <Chip ok={live ? !!eye : null}>{eye ? (eye.m.pupilMm !== null ? `Pupil ${eye.m.pupilMm.toFixed(1)} mm` : "Eye found") : "Finding eye…"}</Chip>
           <Chip ok={live ? live.steady : null}>{live ? (live.steady ? "Steady" : "Moving") : "Steady …"}</Chip>
         </div>
-        {coach?.distance && (
-          <div className="text-[11px] text-white/70" data-testid="distance-meter">
-            <div className="relative h-2 rounded-full bg-white/15">
-              <div
-                className="absolute inset-y-0 rounded-full bg-emerald-300/40"
-                style={{ left: `${coach.distance.okFrom * 100}%`, width: `${(coach.distance.okTo - coach.distance.okFrom) * 100}%` }}
-              />
-              <span
-                className={cn(
-                  "absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-black transition-[left]",
-                  coach.distance.value >= coach.distance.okFrom && coach.distance.value <= coach.distance.okTo ? "bg-emerald-300" : "bg-white",
-                )}
-                style={{ left: `${coach.distance.value * 100}%` }}
-              />
-            </div>
-            <div className="mt-1 flex justify-between">
-              <span>Too far</span>
-              <span>Good</span>
-              <span>Too close</span>
-            </div>
+        <div className={cn("text-[11px] text-white/70", !coach?.distance && "invisible")} data-testid="distance-meter" aria-hidden={!coach?.distance}>
+          <div className="relative h-2 rounded-full bg-white/15">
+            {coach?.distance && (
+              <>
+                <div
+                  className="absolute inset-y-0 rounded-full bg-emerald-300/40"
+                  style={{ left: `${coach.distance.okFrom * 100}%`, width: `${(coach.distance.okTo - coach.distance.okFrom) * 100}%` }}
+                />
+                <span
+                  className={cn(
+                    "absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-black transition-[left]",
+                    coach.distance.value >= coach.distance.okFrom && coach.distance.value <= coach.distance.okTo ? "bg-emerald-300" : "bg-white",
+                  )}
+                  style={{ left: `${coach.distance.value * 100}%` }}
+                />
+              </>
+            )}
           </div>
-        )}
+          <div className="mt-1 flex justify-between">
+            <span>Too far</span>
+            <span>Good</span>
+            <span>Too close</span>
+          </div>
+        </div>
         <div className="flex items-center gap-3 text-[11px] text-white/70">
           <span className="w-14 shrink-0">Sharpness</span>
           <div className="relative h-1.5 flex-1 rounded-full bg-white/15" aria-label="Live sharpness">
@@ -489,7 +493,7 @@ export function EyeCamera({
             <span className="absolute -top-0.5 h-2.5 w-0.5 rounded bg-white/80" style={{ left: `${100 / 3}%` }} />
           </div>
         </div>
-        <p className="text-center text-xs text-white/70">
+        <p className="min-h-[2lh] text-center text-xs text-white/70">
           {autoHold > 0 && !capturing ? "The photo takes itself in a moment…" : (focusNote ?? (coach?.key === "too_dark" || coach?.key === "glare" ? hint.tip : `Fit the ${eyeLabel} in the oval, wide open.`))}
         </p>
 
@@ -676,7 +680,7 @@ function CoachIcon({ k }: { k: CoachKey }) {
 
 function Chip({ ok, children }: { ok: boolean | null; children: React.ReactNode }) {
   return (
-    <span className={cn("rounded-full px-3 py-1", ok === null ? "bg-white/10 text-white/60" : ok ? "bg-white text-black" : "bg-white/15 text-white")}>{children}</span>
+    <span className={cn("truncate rounded-full px-3 py-1 text-center", ok === null ? "bg-white/10 text-white/60" : ok ? "bg-white text-black" : "bg-white/15 text-white")}>{children}</span>
   );
 }
 

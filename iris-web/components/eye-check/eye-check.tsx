@@ -96,7 +96,7 @@ export function EyeCheck() {
   }, [step]);
 
   async function runMatch(p: CapturedPhoto, token: string | null) {
-    if (!p.eyeCanvas) return setMatch({ status: "none" });
+    if (!p.eyeCanvas || !p.quality.ok) return setMatch({ status: "none" });
     setMatch({ status: "loading" });
     try {
       const side = symptoms.eye === "left" ? "left" : "right";
@@ -476,7 +476,9 @@ function Review({
     eye: photo.eye && { ...photo.eye.iris, openness: photo.eye.openness },
     guide: { x: 0, y: 0, w: photo.photoW, h: photo.photoH },
   });
-  const good = q.ok && advice.ready;
+  const tooCloseButSharp = advice.key === "back_up" && !q.issues.includes("blur");
+  const ready = advice.ready || tooCloseButSharp;
+  const good = q.ok && ready;
   return (
     <section className="mt-6" data-testid="review">
       <h2 className="text-lg font-semibold">{good ? "Photo looks good" : "Let's retake this photo"}</h2>
@@ -486,14 +488,14 @@ function Review({
         image; nothing is enlarged.{photo.burst > 1 ? ` Sharpest of ${photo.burst} frames.` : ""}
       </p>
 
-      {!advice.ready && (
+      {!ready && (
         <div className="mt-4 rounded-2xl border-2 border-foreground p-4 text-sm" data-testid="likely-unclear">
           <p className="font-semibold">This photo will probably come back unclear</p>
           <p className="mt-1 text-muted-foreground">{advice.text} Then retake it: the camera tells you when it&apos;s right and takes the photo itself.</p>
         </div>
       )}
 
-      <PhoneFindings eye={photo.eye} />
+      <PhoneFindings eye={photo.eye} quality={q} />
 
       {!q.ok && (
         <ul className="mt-4 space-y-3" data-testid="quality-issues">
@@ -599,7 +601,7 @@ function Result({ result, photo, match, onRetake }: { result: CheckResponse; pho
   }
 
   const text = CATEGORY_TEXT[a.category];
-  const cataract = cataractSignals(a, match, photo?.eye ?? null).verdict;
+  const cataract = cataractSignals(a, match, photo).verdict;
   const urgency = worse(worse(result.triage.urgency, text.urgency), cataract.level === "signs" ? "soon" : "routine");
   const reasons = [...result.triage.reasons];
   if (URGENCY_ORDER.indexOf(text.urgency) > URGENCY_ORDER.indexOf(result.triage.urgency)) reasons.push(text.body);
@@ -631,8 +633,8 @@ function Result({ result, photo, match, onRetake }: { result: CheckResponse; pho
         <GlaucomaNote />
       </ConditionCard>
 
-      {photo && <PhoneFindings eye={photo.eye} />}
-      <PhotoMatch photo={match} />
+      {photo && <PhoneFindings eye={photo.eye} quality={photo.quality} />}
+      <PhotoMatch photo={match} single flagLabel="Leans cataract-like" />
 
       <button type="button" onClick={onRetake} className="mt-6 inline-flex h-11 w-full items-center justify-center gap-2 rounded-2xl border text-sm font-medium">
         <RotateCcw className="size-4" /> Take another photo
@@ -642,7 +644,7 @@ function Result({ result, photo, match, onRetake }: { result: CheckResponse; pho
 }
 
 function CataractCard({ analysis, match, photo }: { analysis: PhotoAnalysis; match: MatchState; photo: CapturedPhoto | null }) {
-  const { signals, verdict } = cataractSignals(analysis, match, photo?.eye ?? null);
+  const { signals, verdict } = cataractSignals(analysis, match, photo);
   return <ConditionCard name="Cataract" verdict={verdict} signals={signals} />;
 }
 

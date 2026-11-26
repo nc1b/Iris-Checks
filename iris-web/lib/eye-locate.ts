@@ -63,7 +63,7 @@ export type FindOptions = {
   faceModel?: boolean;
 };
 
-function faceFits(lm: { x: number; y: number }[]) {
+function faceBox(lm: { x: number; y: number }[]) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const p of lm) {
     x0 = Math.min(x0, p.x);
@@ -71,8 +71,16 @@ function faceFits(lm: { x: number; y: number }[]) {
     x1 = Math.max(x1, p.x);
     y1 = Math.max(y1, p.y);
   }
+  return { x0, y0, x1, y1 };
+}
+
+function faceFits(lm: { x: number; y: number }[]) {
+  const { x0, y0, x1, y1 } = faceBox(lm);
   return x0 > -0.08 && y0 > -0.08 && x1 < 1.08 && y1 < 1.08 && x1 - x0 > 0.12;
 }
+
+const SMALL_FACE = 0.35;
+const TRACK_SPREAD = 0.1;
 
 export function findEye(source: Source, opts: FindOptions = {}): EyeFound | null {
   const { w, h } = sizeOf(source);
@@ -90,9 +98,9 @@ export function findEye(source: Source, opts: FindOptions = {}): EyeFound | null
   const g = toGrey(ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
   const toSmall = (p: IrisGuess) => ({ x: (p.x - region.x) * k, y: (p.y - region.y) * k, r: p.r * k });
   const fromSmall = (c: Circle): IrisGuess => ({ x: region.x + c.x / k, y: region.y + c.y / k, r: c.r / k });
-  const around = (p: IrisGuess) => {
+  const around = (p: IrisGuess, spread = 0.3) => {
     const n = toSmall(p);
-    return findLimbus(g, { rMin: n.r * 0.78, rMax: n.r * 1.3, near: n, reach: Math.max(4, n.r * 0.6) });
+    return findLimbus(g, { rMin: n.r * (1 - spread * 0.75), rMax: n.r * (1 + spread), near: n, reach: Math.max(4, n.r * spread * 2) });
   };
 
   const model = opts.faceModel === false ? null : faceModelNow();
@@ -115,18 +123,33 @@ export function findEye(source: Source, opts: FindOptions = {}): EyeFound | null
         });
         const target = near ?? { x: region.x + region.w / 2, y: region.y + region.h / 2, r: 0 };
         const eye = eyes.sort((a, b) => Math.hypot(a.iris.x - target.x, a.iris.y - target.y) - Math.hypot(b.iris.x - target.x, b.iris.y - target.y))[0];
-        if (eye.iris.r < 4) return null;
-        const sharper = around(eye.iris);
-        return { method: "face-model", ...eye, iris: sharper ? fromSmall(sharper) : eye.iris };
+        if (eye.iris.r >= 4) {
+          const sharper = around(eye.iris);
+          const iris = sharper ? fromSmall(sharper) : eye.iris;
+          const box = faceBox(lm);
+          if (box.x1 - box.x0 >= SMALL_FACE) return { method: "face-model", ...eye, iris };
+          const closeUp = searchIris();
+          return closeUp && closeUp.r > iris.r * 2 ? closeUp.found : { method: "face-model", ...eye, iris };
+        }
       }
     } catch {
     }
   }
 
-  const found = (near && around(near)) || findEyeCircles(g, { rMin: canvas.width * 0.05, rMax: canvas.width * 0.3 }).iris;
-  if (!found) return null;
-  const iris = fromSmall(found);
-  return looksLikeIris(source, iris) ? { method: "iris-search", iris, corners: null, openness: null } : null;
+  return searchIris()?.found ?? null;
+
+  function searchIris() {
+    const verified = (c: Circle | null) => {
+      if (!c) return null;
+      const iris = fromSmall(c);
+      return looksLikeIris(source, iris) ? { r: iris.r, found: { method: "iris-search" as const, iris, corners: null, openness: null } } : null;
+    };
+    // A fresh search each time stops the circle creeping from frame to frame. The last position is only a
+    // fallback, allowed to change size a little, for frames where the fresh search misses.
+    const fresh = verified(findEyeCircles(g, { rMin: canvas.width * 0.05, rMax: canvas.width * 0.3 }).iris);
+    if (fresh && (!near || Math.hypot(fresh.found.iris.x - near.x, fresh.found.iris.y - near.y) < near.r * 1.5)) return fresh;
+    return (near && verified(around(near, TRACK_SPREAD))) || fresh;
+  }
 }
 
 let irisCheck: HTMLCanvasElement | null = null;
@@ -135,7 +158,7 @@ function looksLikeIris(source: Source, iris: IrisGuess) {
   irisCheck ??= document.createElement("canvas");
   irisCheck.width = irisCheck.height = PRECISION_CROP;
   const ctx = irisCheck.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return true;
+  if (!ctx) return false;
   const half = iris.r * SCAN_CROP_SPAN;
   ctx.drawImage(source, iris.x - half, iris.y - half, half * 2, half * 2, 0, 0, PRECISION_CROP, PRECISION_CROP);
   const mid = PRECISION_CROP / 2;
@@ -146,13 +169,12 @@ function looksLikeIris(source: Source, iris: IrisGuess) {
   const y0 = Math.max(0, iris.y - wide);
   const x1 = Math.min(w, iris.x + wide);
   const y1 = Math.min(h, iris.y + wide);
-  if (x1 - x0 < 2 || y1 - y0 < 2) return true;
+  if (x1 - x0 < 2 || y1 - y0 < 2) return false;
   const k = PRECISION_CROP / (2 * wide);
   irisCheck.width = Math.max(1, Math.round((x1 - x0) * k));
   irisCheck.height = Math.max(1, Math.round((y1 - y0) * k));
   ctx.drawImage(source, x0, y0, x1 - x0, y1 - y0, 0, 0, irisCheck.width, irisCheck.height);
-  const bounded = whiteIsBounded(ctx.getImageData(0, 0, irisCheck.width, irisCheck.height), { x: (iris.x - x0) * k, y: (iris.y - y0) * k, r: iris.r * k });
-  return bounded !== false;
+  return whiteIsBounded(ctx.getImageData(0, 0, irisCheck.width, irisCheck.height), { x: (iris.x - x0) * k, y: (iris.y - y0) * k, r: iris.r * k });
 }
 
 const WIDE_SPAN = 2.8;

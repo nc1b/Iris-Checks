@@ -69,11 +69,27 @@ export function grabGuide(video: HTMLVideoElement, viewW: number, viewH: number,
 
 const bytesOf = (dataUrl: string) => Math.round(((dataUrl.length - dataUrl.indexOf(",") - 1) * 3) / 4);
 
+const SAMPLE_W = 256;
+
+function sampleQuality(source: CanvasImageSource, sx: number, sy: number, sw: number, sh: number, side: number, into: HTMLCanvasElement) {
+  const w = SAMPLE_W;
+  const h = Math.max(8, Math.round((sh / sw) * w));
+  into.width = w;
+  into.height = h;
+  const ctx = into.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, w, h);
+  const pixels = ctx.getImageData(0, 0, w, h).data;
+  return { ...measureQuality(pixels, w, h, side), pixels };
+}
+
 export function photoFromFrame(frame: GuideFrame, burst = 1, eyeHint: { x: number; y: number; r: number } | null = null): CapturedPhoto {
   const { canvas } = frame;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const quality = measureQuality(pixels.data, canvas.width, canvas.height, Math.min(frame.cropW, frame.cropH));
+  const side = Math.min(frame.cropW, frame.cropH);
+  const sampled = sampleQuality(canvas, 0, 0, canvas.width, canvas.height, side, document.createElement("canvas"));
+  const quality: QualityReport = sampled
+    ? { ok: sampled.ok, issues: sampled.issues, side: sampled.side, brightness: sampled.brightness, sharpness: sampled.sharpness, clipped: sampled.clipped, contrast: sampled.contrast }
+    : measureQuality(canvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height, side);
   const dataUrl = canvas.toDataURL("image/jpeg", JPEG_QUALITY);
   const enhanced = enhanceEyePhoto(canvas);
   const enhancedUrl = enhanced.canvas.toDataURL("image/jpeg", JPEG_QUALITY);
@@ -121,13 +137,5 @@ export function sampleGuide(
 ): (QualityReport & { pixels: Uint8ClampedArray }) | null {
   if (!video.videoWidth) return null;
   const crop = viewToVideo(guideRect(viewW, viewH), viewW, viewH, video.videoWidth, video.videoHeight, mirrored);
-  const w = 256;
-  const h = Math.max(8, Math.round((crop.h / crop.w) * w));
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return null;
-  ctx.drawImage(video, crop.x, crop.y, crop.w, crop.h, 0, 0, w, h);
-  const pixels = ctx.getImageData(0, 0, w, h).data;
-  return { ...measureQuality(pixels, w, h, Math.round(Math.min(crop.w, crop.h))), pixels };
+  return sampleQuality(video, crop.x, crop.y, crop.w, crop.h, Math.round(Math.min(crop.w, crop.h)), canvas);
 }

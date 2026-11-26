@@ -235,12 +235,13 @@ export function irisEdges(img: ImageData, guess: Circle, sizeTolerance = 0.35) {
   return !!fitted && Math.abs(fitted.r / guess.r - 1) <= sizeTolerance;
 }
 
-export const WHITE_BOUND = { near: [1.12, 1.3], far: [2.0, 2.6], margin: 0.08 };
+export const WHITE_BOUND = { near: [1.12, 1.3], far: [2.0, 2.6], margin: 0.08, brighter: 1.25, maxSat: 0.32, alone: { brighter: 1.6, maxSat: 0.22 } };
 
-export function whiteIsBounded(img: ImageData, c: Circle): boolean | null {
+export function whiteIsBounded(img: ImageData, c: Circle): boolean {
   const { width: w, height: h, data } = img;
-  const sat = (k0: number, k1: number, side: number) => {
-    const v: number[] = [];
+  const sample = (k0: number, k1: number, side: number) => {
+    const sats: number[] = [];
+    const lumas: number[] = [];
     for (let i = 0; i < 4; i++) {
       const k = k0 + ((k1 - k0) * i) / 3;
       for (let a = -25; a <= 25; a += 5) {
@@ -250,20 +251,31 @@ export function whiteIsBounded(img: ImageData, c: Circle): boolean | null {
         const o = (y * w + x) * 4;
         const luma = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
         if (luma < 8 || luma > 250) continue;
-        v.push(1 - Math.min(data[o], data[o + 1], data[o + 2]) / luma);
+        lumas.push(luma);
+        sats.push(1 - Math.min(data[o], data[o + 1], data[o + 2]) / luma);
       }
     }
-    return v.length >= 12 ? quantile(v, 0.5) : null;
+    return sats.length >= 12 ? { sat: quantile(sats, 0.5), luma: quantile(lumas, 0.5) } : null;
   };
-  let known = false;
-  for (const side of [-1, 1]) {
-    const near = sat(WHITE_BOUND.near[0], WHITE_BOUND.near[1], side);
-    const far = sat(WHITE_BOUND.far[0], WHITE_BOUND.far[1], side);
-    if (near === null || far === null) continue;
-    known = true;
-    if (far - near >= WHITE_BOUND.margin) return true;
+  const inside: number[] = [];
+  for (let y = Math.max(0, Math.round(c.y - c.r * 0.7)); y <= Math.min(h - 1, Math.round(c.y + c.r * 0.7)); y += 2) {
+    for (let x = Math.max(0, Math.round(c.x - c.r * 0.7)); x <= Math.min(w - 1, Math.round(c.x + c.r * 0.7)); x += 2) {
+      if (Math.hypot(x - c.x, y - c.y) > c.r * 0.7) continue;
+      const o = (y * w + x) * 4;
+      const luma = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+      if (luma < 235) inside.push(luma);
+    }
   }
-  return known ? false : null;
+  if (inside.length < 12) return false;
+  const iris = quantile(inside, 0.5);
+  const B = WHITE_BOUND;
+  for (const side of [-1, 1]) {
+    const near = sample(B.near[0], B.near[1], side);
+    if (!near || near.sat > B.maxSat || near.luma < iris * B.brighter + 8) continue;
+    const far = sample(B.far[0], B.far[1], side);
+    if (far ? far.sat - near.sat >= B.margin : near.luma >= iris * B.alone.brighter && near.sat <= B.alone.maxSat) return true;
+  }
+  return false;
 }
 
 export function fitEye(img: ImageData, guess: Circle, sizeTolerance = 0.35): EyeFit {

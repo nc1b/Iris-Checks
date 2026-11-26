@@ -111,7 +111,7 @@ export function triage(s: Symptoms): Triage {
   }
   if (s.blurry && s.duration !== "longer") reasons.push("New blurry vision that doesn't clear when you blink is worth getting checked within a few days.");
   if (s.discharge === "thick") reasons.push("Thick yellow or green discharge can mean an infection that may need treatment.");
-  if ((s.redness || s.discharge !== "none") && (s.duration === "4_14_days" || s.duration === "longer")) {
+  if ((s.redness || s.discharge === "watery" || s.discharge === "thick") && (s.duration === "4_14_days" || s.duration === "longer")) {
     reasons.push("Redness or discharge lasting more than a few days should be checked.");
   }
   if (reasons.length) return { urgency: "soon", reasons };
