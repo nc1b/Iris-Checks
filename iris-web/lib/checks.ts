@@ -50,7 +50,8 @@ export const CHECKS: Check[] = [
     signal: "Lens cloudiness",
     measures: "Whether the pupil looks hazy or gray in the close-up instead of clear and dark.",
     why: "Cataracts are very common with age and the leading cause of blindness worldwide, and surgery can fix them.",
-    evidence: "Several phone + AI studies matched eye doctors about 90% of the time, mostly with controlled lighting. Iris reuses the same close-ups as the other two checks.",
+    evidence:
+      "In small published studies, phone photos read by software agreed with eye doctors in roughly 75–96% of cases, usually with a clip-on lens or controlled lighting. Iris itself hasn't been tested against eye doctors yet.",
     stage: "Best studied",
     limits: "Works best for advanced cataracts; glare and lighting can look like haze, and early ones may be missed.",
     nextStep: "An eye exam",

@@ -1,4 +1,5 @@
 import type { ImageEmbedder } from "@mediapipe/tasks-vision";
+import { createWithFallback, IMAGE_EMBEDDER_MODEL_URLS, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
 import thresholds from "@/data/eye-photo-thresholds.json";
 
 export const PHOTO_LABELS = thresholds.labels as PhotoLabel[];
@@ -17,9 +18,6 @@ export const PHOTO_CONDITIONS: Record<PhotoCondition, { name: string; summary: s
   eyelid: { name: "Eyelid problem", summary: "A drooping, swollen or bumpy eyelid", nextStep: "A doctor visit; call 911 if a droop came on suddenly" },
 };
 
-const MEDIAPIPE_VERSION = "1.1.1";
-const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`;
-const EMBEDDER_URL = "https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_large/float32/1/mobilenet_v3_large.tflite";
 
 export const PHOTO_SMALL = 96;
 const PHOTO_INPUT = 224;
@@ -43,15 +41,16 @@ let embedderPromise: Promise<ImageEmbedder> | null = null;
 export function loadEyeEmbedder() {
   embedderPromise ??= (async () => {
     const vision = await import("@mediapipe/tasks-vision");
-    const fileset = await vision.FilesetResolver.forVisionTasks(WASM_URL);
-    const make = (delegate: "GPU" | "CPU") =>
+    const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+    const { model } = await createWithFallback(IMAGE_EMBEDDER_MODEL_URLS, (url, delegate) =>
       vision.ImageEmbedder.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: EMBEDDER_URL, delegate },
+        baseOptions: { modelAssetPath: url, delegate },
         runningMode: "IMAGE",
         l2Normalize: true,
         quantize: false,
-      });
-    return make("GPU").catch(() => make("CPU"));
+      }),
+    );
+    return model;
   })().catch((e) => {
     embedderPromise = null;
     throw e;

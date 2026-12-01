@@ -27,7 +27,7 @@ export const CLOSE_UP = {
   uncoveredFrames: 6,
   maxJump: 0.3,
   maxDrift: 0.15,
-  holdFrames: 24,
+  holdSeconds: 0.8,
   pupilWaitSeconds: 2.5,
 };
 
@@ -99,7 +99,18 @@ export type EyeRecording = {
   samples: Sample[];
   haze: number[];
   screen?: number;
+  // When the flash was actually painted, in seconds from the start of the recording. The requested times are
+  // what the protocol says; a busy phone can paint the flash later, and the response is timed from the real one.
+  flash?: { on: number | null; off: number | null };
 };
+
+export function recordedProtocol(rec: EyeRecording): Protocol {
+  const stim = EYE_PROTOCOL.stimuli[0];
+  const on = rec.flash?.on;
+  if (on === null || on === undefined || !Number.isFinite(on)) return EYE_PROTOCOL;
+  const off = rec.flash?.off ?? on + (stim.offset - stim.onset);
+  return { ...EYE_PROTOCOL, stimuli: [{ ...stim, onset: on, offset: Math.max(on + 0.1, off) }] };
+}
 
 const MIN_SAMPLE_CONTRAST = 8;
 
@@ -114,9 +125,22 @@ export function nextScreenLight(level: number, light: number | null, hold = fals
 
 export const MATCH_DISTANCE = 0.1;
 
-export function frameChecks(target: EyeReading | null, match: number | null = null) {
-  const min = match ? Math.max(CLOSE_UP.minIrisPx, match * (1 - MATCH_DISTANCE)) : CLOSE_UP.minIrisPx;
-  const max = match ? Math.min(CLOSE_UP.maxIrisPx, match * (1 + MATCH_DISTANCE)) : CLOSE_UP.maxIrisPx;
+// CLOSE_UP's iris sizes are for a 1080p camera. Phones give 720p, 1080p or more, and the eye should be the
+// same distance from the phone whatever the camera, so the sizes scale with the frame's short side. Below
+// MIN_IRIS_PX the pupil is too few pixels to time its reflex, whatever the camera.
+export const MIN_IRIS_PX = 16;
+export const REFERENCE_SHORT_SIDE = 1080;
+
+export function irisWindow(frameW: number, frameH: number) {
+  const k = Math.min(frameW, frameH) / REFERENCE_SHORT_SIDE || 1;
+  const min = Math.max(MIN_IRIS_PX, CLOSE_UP.minIrisPx * k);
+  return { min, max: Math.max(min * 2.5, CLOSE_UP.maxIrisPx * k), far: min * (11 / CLOSE_UP.minIrisPx) };
+}
+
+export function frameChecks(target: EyeReading | null, match: number | null = null, frame: { w: number; h: number } = { w: REFERENCE_SHORT_SIDE, h: REFERENCE_SHORT_SIDE }) {
+  const size = irisWindow(frame.w, frame.h);
+  const min = match ? Math.max(size.min, match * (1 - MATCH_DISTANCE)) : size.min;
+  const max = match ? Math.min(size.max, match * (1 + MATCH_DISTANCE)) : size.max;
   return {
     sharp: !!target && Number.isFinite(target.pupilR) && target.contrast >= CLOSE_UP.minContrast && target.coverage >= CLOSE_UP.minCoverage,
     distance: !target ? null : target.irisR < min ? ("far" as const) : target.irisR > max ? ("close" as const) : ("ok" as const),
@@ -138,10 +162,11 @@ export class Steadiness {
     }
     const h = this.history;
     h.push({ t, x: target.cx, y: target.cy });
-    while (h.length > 1 && t - h[0].t > 0.4) h.shift();
-    const older = h.filter((p) => t - p.t > 0.2);
-    const newer = h.filter((p) => t - p.t <= 0.2);
-    if (older.length < 2 || newer.length < 2) return false;
+    // About 0.4 s of positions, stretched up to 1.2 s on slow phones so there are at least four to compare.
+    while (h.length > 1 && t - h[0].t > 0.4 && (h.length > 4 || t - h[0].t > 1.2)) h.shift();
+    if (h.length < 4) return false;
+    const older = h.slice(0, h.length >> 1);
+    const newer = h.slice(h.length >> 1);
     const avg = (ps: { x: number; y: number }[]) => ({ x: ps.reduce((a, p) => a + p.x, 0) / ps.length, y: ps.reduce((a, p) => a + p.y, 0) / ps.length });
     const a = avg(older);
     const b = avg(newer);
@@ -152,7 +177,42 @@ export class Steadiness {
   }
 }
 
-export const PUPIL_STABLE = { window: 0.6, minReadings: 5, maxSpread: 0.15 };
+// Runs a slow step at most about a third of the time: after a run that took d ms, it waits 2d (up to maxGap)
+// before running again, and hands back the last result in between while it is younger than reuse ms.
+export class Throttled<T> {
+  private value: T | undefined;
+  private at = -Infinity;
+  private gap = 0;
+  private readonly reuse: number;
+  private readonly maxGap: number;
+
+  constructor(reuse: number, maxGap: number) {
+    this.reuse = reuse;
+    this.maxGap = maxGap;
+  }
+
+  reset() {
+    this.value = undefined;
+    this.at = -Infinity;
+    this.gap = 0;
+  }
+
+  last(now: number): T | undefined {
+    return now - this.at < this.reuse ? this.value : undefined;
+  }
+
+  run(now: number, step: () => T): T | undefined {
+    if (now - this.at < this.gap) return this.last(now);
+    const started = performance.now();
+    this.value = step();
+    this.at = now;
+    this.gap = Math.min(this.maxGap, (performance.now() - started) * 2);
+    return this.value;
+  }
+}
+
+// The window holds at least 0.6 s of readings, stretching up to 1.5 s on slow phones so it still has five.
+export const PUPIL_STABLE = { window: 0.6, maxWindow: 1.5, minReadings: 5, maxSpread: 0.15 };
 
 export class PupilStability {
   private history: { t: number; ratio: number }[] = [];
@@ -163,7 +223,7 @@ export class PupilStability {
 
   update(t: number, target: EyeReading | null) {
     const h = this.history;
-    while (h.length && t - h[0].t > PUPIL_STABLE.window) h.shift();
+    while (h.length && t - h[0].t > PUPIL_STABLE.window && (h.length > PUPIL_STABLE.minReadings || t - h[0].t > PUPIL_STABLE.maxWindow)) h.shift();
     if (!target || !Number.isFinite(target.pupilR) || !(target.irisR > 0)) return false;
     const ratio = target.pupilR / target.irisR;
     h.push({ t, ratio });
@@ -178,12 +238,12 @@ export function recordedIrisPx(rec: EyeRecording, side: ImageSide) {
 }
 
 export class LineUpHold {
-  frames = 0;
+  private held = 0;
   private unseen = 0;
   private last: number | null = null;
 
   reset() {
-    this.frames = 0;
+    this.held = 0;
     this.unseen = 0;
     this.last = null;
   }
@@ -196,7 +256,8 @@ export class LineUpHold {
     else if (!ready) this.unseen = Math.max(0, this.unseen - dt * 0.5);
     const unseen = this.pupilUnseen();
     const good = ready && (f.sharp || unseen);
-    this.frames = good ? this.frames + 1 : Math.max(0, this.frames - (unseen ? 1 : 3));
+    // Counted in seconds, not frames, so the hold takes as long on a 10 fps phone as on a 30 fps one.
+    this.held = good ? this.held + dt : Math.max(0, this.held - dt * (unseen ? 1 : 3));
     return good;
   }
 
@@ -205,16 +266,23 @@ export class LineUpHold {
   }
 
   get done() {
-    return this.frames >= CLOSE_UP.holdFrames;
+    return this.held >= CLOSE_UP.holdSeconds;
+  }
+
+  get progress() {
+    return Math.min(1, this.held / CLOSE_UP.holdSeconds);
   }
 }
 
 export type RecordingState = { start: number; eye: PersonEye; rec: EyeRecording };
 
-export function recordFrame(state: RecordingState, t: number, target: EyeReading | null, side: ImageSide) {
-  const stim = EYE_PROTOCOL.stimuli.find((s) => t >= s.onset && t < s.offset);
+// `lit` is whether the flash was on screen when this frame was captured, from the flash scheduler. Without it the
+// requested protocol times are used. `frame` is the camera's frame number, so a repeated frame isn't counted twice.
+export function recordFrame(state: RecordingState, t: number, target: EyeReading | null, side: ImageSide, frame?: number, lit?: boolean) {
+  const stim = lit ?? EYE_PROTOCOL.stimuli.some((s) => t >= s.onset && t < s.offset);
   const open = (target?.ear ?? 0) > OPEN_EAR;
   const sample: Sample = { t, open };
+  if (frame !== undefined) sample.frame = frame;
   if (target && Number.isFinite(target.pupilR) && target.contrast >= MIN_SAMPLE_CONTRAST)
     sample[side] = { pupilPx: target.pupilR, irisPx: target.irisFitted ? target.irisR : NaN, contrast: target.contrast };
   if (target && open) sample.light = target.light;
@@ -249,19 +317,23 @@ const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
 
 export function analyseEye(rec: EyeRecording | null): EyeResult | null {
   if (!rec || rec.samples.length === 0) return null;
-  const analysis = analyse(rec.samples, EYE_PROTOCOL);
-  const usable = analysis.quality.ok && analysis.quality.validFraction >= MIN_VALID_FRACTION && analysis.perStimulus.length > 0;
+  const analysis = analyse(rec.samples, recordedProtocol(rec));
+  const haze = rec.haze.length >= MIN_HAZE_FRAMES ? median(rec.haze) : null;
+  // A grey pupil (a cloudy lens) hides its own edge, so its reaction to the flash can't be timed reliably and
+  // would make a healthy eye look weaker than the other. Its reflex numbers are left out; the haze still counts.
+  const cloudy = haze !== null && haze >= HAZE.borderline;
+  const usable = !cloudy && analysis.quality.ok && analysis.quality.validFraction >= MIN_VALID_FRACTION && analysis.perStimulus.length > 0;
   return {
     analysis,
     usable,
     restingMm: usable && analysis.metrics.restingRatio !== null ? analysis.metrics.restingRatio * IRIS_DIAMETER_MM : null,
-    haze: rec.haze.length >= MIN_HAZE_FRAMES ? median(rec.haze) : null,
+    haze,
   };
 }
 
 export function lightCheck(rec: EyeRecording | null): "dark" | "weak-flash" | "ok" | null {
   if (!rec) return null;
-  const stim = EYE_PROTOCOL.stimuli[0];
+  const stim = recordedProtocol(rec).stimuli[0];
   const rest = median(rec.samples.filter((s) => s.light !== undefined && s.t < stim.onset).map((s) => s.light!));
   const lit = median(rec.samples.filter((s) => s.light !== undefined && s.t >= stim.onset + 0.1 && s.t < stim.offset).map((s) => s.light!));
   if (rest === null || lit === null) return null;
@@ -287,8 +359,12 @@ export function combineEyes(recordings: Record<PersonEye, EyeRecording | null>):
   set("latency", avg("latency"), 3);
   set("velocity", avg("velocity"), 2);
 
-  if (eyes.left?.usable) set("leftLitAmplitude", eyes.left.analysis.metrics.amplitude, 1);
-  if (eyes.right?.usable) set("rightLitAmplitude", eyes.right.analysis.metrics.amplitude, 1);
+  // A cloudy lens dims the light reaching the retina, so that eye reacts less, as if its nerve were weak, and its
+  // grey pupil's edge is hard to trace, so its size is off. The two eyes' reactions and sizes are compared only
+  // when each lens was measured clear; an unmeasured lens could hide a cataract.
+  const lensClear = (e: EyeResult | null) => !!e?.usable && e.haze !== null;
+  if (lensClear(eyes.left)) set("leftLitAmplitude", eyes.left!.analysis.metrics.amplitude, 1);
+  if (lensClear(eyes.right)) set("rightLitAmplitude", eyes.right!.analysis.metrics.amplitude, 1);
   const sameLight = Math.abs((recordings.left?.screen ?? 0) - (recordings.right?.screen ?? 0)) <= 0.1;
   if (!sameLight) {
     delete metrics.leftLitAmplitude;
@@ -298,16 +374,20 @@ export function combineEyes(recordings: Record<PersonEye, EyeRecording | null>):
     const strong = Math.max(metrics.leftLitAmplitude, metrics.rightLitAmplitude);
     if (strong > 0) metrics.reflexBalance = round(Math.min(metrics.leftLitAmplitude, metrics.rightLitAmplitude) / strong, 3);
   }
-  if (eyes.left?.restingMm != null && eyes.right?.restingMm != null) {
+  if (lensClear(eyes.left) && lensClear(eyes.right) && eyes.left?.restingMm != null && eyes.right?.restingMm != null) {
     set("sizeDiffMm", Math.abs(eyes.left.restingMm - eyes.right.restingMm), 2);
   }
 
   set("hazeLeft", eyes.left?.haze, 3);
   set("hazeRight", eyes.right?.haze, 3);
 
+  // validFraction is the capture quality of the eyes the reflex numbers came from; each eye's own quality is kept
+  // too, so one well-tracked eye doesn't make a scan look fully captured.
   const scanned = usable.length ? usable : EYE_ORDER.map((e) => eyes[e]).filter((e): e is EyeResult => !!e);
   const fractions = scanned.map((e) => e.analysis.quality.validFraction);
   set("validFraction", fractions.length ? Math.min(...fractions) : null, 2);
+  set("validFractionLeft", eyes.left?.analysis.quality.validFraction, 2);
+  set("validFractionRight", eyes.right?.analysis.quality.validFraction, 2);
 
   const warnings: string[] = [];
   for (const eye of EYE_ORDER) {
@@ -320,6 +400,10 @@ export function combineEyes(recordings: Record<PersonEye, EyeRecording | null>):
         `Your ${eye} eye: ${reasons[0] ?? "Iris couldn't track the pupil clearly through the flash."} Hold the phone close and steady, in a dimmer room, and try not to blink.`,
       );
     }
+  }
+  for (const eye of EYE_ORDER) {
+    const reason = eyes[eye]?.usable ? eyes[eye]!.analysis.quality.timingReason : null;
+    if (reason) warnings.push(`Your ${eye} eye: ${reason}`);
   }
   for (const eye of EYE_ORDER) {
     const light = lightCheck(recordings[eye]);

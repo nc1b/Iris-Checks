@@ -29,3 +29,6 @@ yarn-error.log*
 
 *.tsbuildinfo
 next-env.d.ts
+
+# MediaPipe WebAssembly, copied from node_modules at build time
+/public/mediapipe/

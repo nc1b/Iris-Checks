@@ -8,7 +8,7 @@ import { AuthShell, type Testimonial } from "@/components/ui/sign-in";
 const quotes: Testimonial[] = [
   { avatarSrc: "/quotes/franklin.jpg", name: "Benjamin Franklin", handle: "Inventor, 1735", text: "An ounce of prevention is worth a pound of cure." },
   { avatarSrc: "/quotes/leonardo.jpg", name: "Leonardo da Vinci", handle: "Notebooks", text: "The eye, which is termed the window of the soul…" },
-  { avatarSrc: "/quotes/clarke.jpg", name: "Arthur C. Clarke", handle: "Profiles of the Future", text: "Any sufficiently advanced technology is indistinguishable from magic." },
+  { initials: "AC", name: "Arthur C. Clarke", handle: "Profiles of the Future", text: "Any sufficiently advanced technology is indistinguishable from magic." },
 ];
 
 const HERO = "https://images.unsplash.com/photo-1576176243977-7c62b6472a31?w=1600&q=80&auto=format&fit=crop";
@@ -51,8 +51,21 @@ export function errorText(error: { message?: string; longMessage?: string } | nu
   return error.longMessage || error.message || "Something went wrong. Please try again.";
 }
 
+// Where to go after signing in: a ?next= path on this site under /dashboard (so a link can't send people
+// elsewhere), or the dashboard.
+export function nextPath(): string {
+  if (typeof window === "undefined") return "/dashboard";
+  const next = new URLSearchParams(window.location.search).get("next") ?? "";
+  return /^\/dashboard(\/[a-z0-9-]+)*$/.test(next) ? next : "/dashboard";
+}
+
+export function withNext(path: string): string {
+  const next = nextPath();
+  return next === "/dashboard" ? path : `${path}?next=${encodeURIComponent(next)}`;
+}
+
 export function goToDashboard(decorateUrl: (url: string) => string, push: (url: string) => void) {
-  const url = decorateUrl("/dashboard");
+  const url = decorateUrl(nextPath());
   if (url.startsWith("http")) window.location.href = url;
   else push(url);
 }

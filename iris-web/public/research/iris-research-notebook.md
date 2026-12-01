@@ -27,7 +27,7 @@ Each result can only say **"looks typical"** or **"see a doctor"**, never "you h
 | **Does the person notice?** | Often not for years | Not until a lot of vision is gone ("silent thief of sight") | Usually yes (blur, glare), but slowly |
 | **What the phone measures** | Pupil reaction: resting size, how much and how fast it shrinks, the delay | Left vs right: pupil reaction when only one eye is lit (cover the other) | Flash photo of the pupil: gray/white haze instead of a clear dark pupil and red glow |
 | **Extra steps in the scan** | 1 flash (both eyes) | 2 short flashes (one per eye) | None; it reuses the flash frames |
-| **How proven on phones** | **Not proven.** Only clinic devices so far | **Early.** A few small phone studies | **Best proven.** Several phone + AI studies at about 90% accuracy |
+| **How proven on phones** | **Not proven.** Only clinic devices so far | **Early.** A few small phone studies | **Best proven.** Several small phone + AI studies, roughly 75–96% agreement with eye doctors |
 | **How new it is** | **New** (our original part) | Partly new (phone version of an old doctor's test) | Not new (many apps and papers) |
 | **Next step if flagged** | Blood test (A1C) | Eye exam: eye pressure + optic nerve | Eye exam |
 

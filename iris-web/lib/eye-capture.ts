@@ -33,8 +33,10 @@ export function viewPointToVideo(px: number, py: number, viewW: number, viewH: n
 }
 
 export type CapturedPhoto = {
-  dataUrl: string;
-  enhancedUrl: string;
+  // An object URL for showing the photo; release it with releasePhoto when the photo is discarded.
+  url: string;
+  blob: Blob;
+  enhancedBlob: Blob | null;
   enhance: EnhanceReport;
   burst: number;
   eye: EyeMeasure | null;
@@ -47,6 +49,7 @@ export type CapturedPhoto = {
   frameH: number;
   bytes: number;
   quality: QualityReport;
+  source: "camera" | "file";
 };
 
 export type GuideFrame = { canvas: HTMLCanvasElement; cropW: number; cropH: number; frameW: number; frameH: number; crop: Rect; scale: number };
@@ -67,37 +70,102 @@ export function grabGuide(video: HTMLVideoElement, viewW: number, viewH: number,
   return { canvas, cropW: Math.round(crop.w), cropH: Math.round(crop.h), frameW, frameH, crop, scale: outW / crop.w };
 }
 
-const bytesOf = (dataUrl: string) => Math.round(((dataUrl.length - dataUrl.indexOf(",") - 1) * 3) / 4);
+// Encoding runs off the main thread where the browser supports it (toBlob is asynchronous), instead of the
+// synchronous toDataURL, which froze the page for a moment on slower phones.
+function toJpeg(canvas: HTMLCanvasElement, quality = JPEG_QUALITY): Promise<Blob> {
+  return new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("The photo couldn't be encoded."))), "image/jpeg", quality));
+}
 
-export function photoFromFrame(frame: GuideFrame, burst = 1, eyeHint: { x: number; y: number; r: number } | null = null): CapturedPhoto {
+export function releasePhoto(photo: CapturedPhoto | null) {
+  if (!photo) return;
+  URL.revokeObjectURL(photo.url);
+  if (photo.eyeCanvas) photo.eyeCanvas.width = photo.eyeCanvas.height = 0;
+}
+
+const SAMPLE_W = 256;
+
+function sampleQuality(source: CanvasImageSource, sx: number, sy: number, sw: number, sh: number, side: number, into: HTMLCanvasElement) {
+  const w = SAMPLE_W;
+  const h = Math.max(8, Math.round((sh / sw) * w));
+  into.width = w;
+  into.height = h;
+  const ctx = into.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, w, h);
+  const pixels = ctx.getImageData(0, 0, w, h).data;
+  return { ...measureQuality(pixels, w, h, side), pixels };
+}
+
+// The photo, its quality and the eye position are all measured from this one frame, so what's shown, measured and
+// uploaded always match.
+export async function photoFromFrame(
+  frame: GuideFrame,
+  burst = 1,
+  eyeHint: { x: number; y: number; r: number } | null = null,
+  source: CapturedPhoto["source"] = "camera",
+): Promise<CapturedPhoto> {
   const { canvas } = frame;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const quality = measureQuality(pixels.data, canvas.width, canvas.height, Math.min(frame.cropW, frame.cropH));
-  const dataUrl = canvas.toDataURL("image/jpeg", JPEG_QUALITY);
-  const enhanced = enhanceEyePhoto(canvas);
-  const enhancedUrl = enhanced.canvas.toDataURL("image/jpeg", JPEG_QUALITY);
+  const side = Math.min(frame.cropW, frame.cropH);
+  const sampled = sampleQuality(canvas, 0, 0, canvas.width, canvas.height, side, document.createElement("canvas"));
+  const quality: QualityReport = sampled
+    ? { ok: sampled.ok, issues: sampled.issues, side: sampled.side, brightness: sampled.brightness, sharpness: sampled.sharpness, clipped: sampled.clipped, contrast: sampled.contrast }
+    : measureQuality(canvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height, side);
   const near = eyeHint && { x: (eyeHint.x - frame.crop.x) * frame.scale, y: (eyeHint.y - frame.crop.y) * frame.scale, r: eyeHint.r * frame.scale };
   const eye = measureEye(canvas, { near });
+  const eyeCanvas = eye ? eyeSquare(canvas, eye.iris) : null;
+  const enhanced = enhanceEyePhoto(canvas);
+  // toBlob copies the canvas when called, so the camera may reuse its buffers straight away.
+  const [blob, enhancedBlob] = await Promise.all([toJpeg(canvas), toJpeg(enhanced.canvas).catch(() => null)]);
+  enhanced.canvas.width = enhanced.canvas.height = 0;
   return {
-    dataUrl,
-    enhancedUrl,
+    url: URL.createObjectURL(blob),
+    blob,
+    enhancedBlob,
     eye,
     photoW: canvas.width,
     photoH: canvas.height,
-    eyeCanvas: eye ? eyeSquare(canvas, eye.iris) : null,
+    eyeCanvas,
     enhance: enhanced.report,
     burst,
     cropW: frame.cropW,
     cropH: frame.cropH,
     frameW: frame.frameW,
     frameH: frame.frameH,
-    bytes: bytesOf(dataUrl),
+    bytes: blob.size,
     quality,
+    source,
   };
 }
 
-export function captureGuide(video: HTMLVideoElement, viewW: number, viewH: number, mirrored: boolean): CapturedPhoto {
+// A photo taken with the phone's own camera app or picked from the library. createImageBitmap with
+// imageOrientation "from-image" applies the EXIF rotation, so sideways photos come out upright. HEIC (iPhone)
+// decodes only where the browser supports it (Safari); elsewhere the caller explains what to do.
+export async function photoFromFile(file: File): Promise<CapturedPhoto> {
+  if (!/^image\//.test(file.type) && !/\.(heic|heif|jpe?g|png|webp)$/i.test(file.name)) throw new Error("That file isn't a photo.");
+  let bitmap: ImageBitmap;
+  try {
+    // Older Safari rejects the orientation option; current browsers apply the photo's rotation by default anyway.
+    bitmap = await createImageBitmap(file, { imageOrientation: "from-image" }).catch(() => createImageBitmap(file));
+  } catch {
+    if (/heic|heif/i.test(file.type) || /\.hei[cf]$/i.test(file.name))
+      throw new Error("This browser can't open HEIC photos. On iPhone, open this page in Safari, or set Settings > Camera > Formats to Most Compatible, then try again.");
+    throw new Error("That photo couldn't be opened. Try a JPEG or PNG, or take the photo here instead.");
+  }
+  const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
+  const w = Math.max(1, Math.round(bitmap.width * scale));
+  const h = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(bitmap, 0, 0, w, h);
+  const frame: GuideFrame = { canvas, cropW: bitmap.width, cropH: bitmap.height, frameW: bitmap.width, frameH: bitmap.height, crop: { x: 0, y: 0, w: bitmap.width, h: bitmap.height }, scale };
+  bitmap.close();
+  return photoFromFrame(frame, 1, null, "file");
+}
+
+export function captureGuide(video: HTMLVideoElement, viewW: number, viewH: number, mirrored: boolean): Promise<CapturedPhoto> {
   return photoFromFrame(grabGuide(video, viewW, viewH, mirrored));
 }
 
@@ -121,13 +189,5 @@ export function sampleGuide(
 ): (QualityReport & { pixels: Uint8ClampedArray }) | null {
   if (!video.videoWidth) return null;
   const crop = viewToVideo(guideRect(viewW, viewH), viewW, viewH, video.videoWidth, video.videoHeight, mirrored);
-  const w = 256;
-  const h = Math.max(8, Math.round((crop.h / crop.w) * w));
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return null;
-  ctx.drawImage(video, crop.x, crop.y, crop.w, crop.h, 0, 0, w, h);
-  const pixels = ctx.getImageData(0, 0, w, h).data;
-  return { ...measureQuality(pixels, w, h, Math.round(Math.min(crop.w, crop.h))), pixels };
+  return sampleQuality(video, crop.x, crop.y, crop.w, crop.h, Math.round(Math.min(crop.w, crop.h)), canvas);
 }

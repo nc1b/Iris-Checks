@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { GUIDE, grabGuide, guideRect, motionBetween, photoFromFrame, sampleGuide, viewPointToVideo, viewToVideo, type CapturedPhoto, type GuideFrame } from "@/lib/eye-capture";
+import { GUIDE, grabGuide, guideRect, motionBetween, photoFromFrame, releasePhoto, sampleGuide, viewPointToVideo, viewToVideo, type CapturedPhoto, type GuideFrame } from "@/lib/eye-capture";
 import { coach as coachFor, type Coach, type CoachKey } from "@/lib/eye-coach";
 import { loadFaceModel, measureEye, type EyeMeasure } from "@/lib/eye-locate";
 import { QUALITY_LIMITS, type QualityReport } from "@/lib/photo-quality";
@@ -45,7 +45,17 @@ const BEST_WINDOW_MS = 1500;
 const AUTO_TICKS = 10;
 const EXPOSURE_STEP_MS = 900;
 const EYE_EVERY = 2;
-const EYE_STALE_MS = 900;
+const EYE_MISSES = 2;
+const EYE_MAX_AGE_MS = 3000;
+const FULL_SEARCH_EVERY = 4;
+// A camera that opens but hasn't shown a picture after this long gets "Tap to start preview", Retry and Switch.
+const FIRST_FRAME_MS = 5000;
+// Ask for 1080p first; step up to 4K only if the eye is too small and the phone keeps up.
+const START_RES = { width: 1920, height: 1080 };
+const HIGH_RES = { width: 3840, height: 2160 };
+const UPGRADE_AFTER_TICKS = 8;
+const FAST_TICK_MS = 60;
+const MAX_TICK_ERRORS = 3;
 
 type CapabilitiesPlus = MediaTrackCapabilities & {
   zoom?: { min: number; max: number; step?: number };
@@ -58,7 +68,8 @@ type CapabilitiesPlus = MediaTrackCapabilities & {
 };
 
 type Live = QualityReport & { motion: number | null; steady: boolean };
-type Best = { frame: GuideFrame; score: number; at: number };
+// The best frame so far, with the eye position measured on that same frame (null if the eye wasn't measured on it).
+type Best = { frame: GuideFrame; score: number; at: number; iris: { x: number; y: number; r: number } | null };
 
 export function EyeCamera({
   facing,
@@ -67,6 +78,7 @@ export function EyeCamera({
   onFacing,
   onCapture,
   onClose,
+  onUseNative,
 }: {
   facing: Facing;
   eyeLabel: string;
@@ -74,6 +86,7 @@ export function EyeCamera({
   onFacing: (f: Facing) => void;
   onCapture: (photo: CapturedPhoto) => void;
   onClose: () => void;
+  onUseNative: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
@@ -101,15 +114,31 @@ export function EyeCamera({
   const best = useRef<Best | null>(null);
   const framesSeen = useRef<number[]>([]);
   const [eye, setEye] = useState<LiveEye | null>(null);
-  const eyeRef = useRef<{ m: EyeMeasure; at: number } | null>(null);
+  const eyeRef = useRef<{ m: EyeMeasure; at: number; misses: number } | null>(null);
+  const eyeFresh = (now: number) => !!eyeRef.current && now - eyeRef.current.at < EYE_MAX_AGE_MS;
   const eyeScratch = useRef<HTMLCanvasElement | null>(null);
   const tickCount = useRef(0);
+  const measureCount = useRef(0);
   const [coach, setCoach] = useState<Coach | null>(null);
   const [resolution, setResolution] = useState<string>("");
   const [attempt, setAttempt] = useState(0);
   const [screenLight, setScreenLight] = useState(false);
   const screenLightAuto = useRef(false);
-  const mirrored = facing === "user";
+  const [appliedFacing, setAppliedFacing] = useState<Facing | null>(null);
+  const [viewSize, setViewSize] = useState<{ w: number; h: number } | null>(null);
+  const [previewReady, setPreviewReady] = useState(false);
+  const [previewStalled, setPreviewStalled] = useState(false);
+  const [focusFar, setFocusFar] = useState<number | null>(null);
+  const bestCanvases = useRef<[HTMLCanvasElement, HTMLCanvasElement] | null>(null);
+  const lastMedia = useRef<number | null>(null);
+  const tickMs = useRef(0);
+  const smallTicks = useRef(0);
+  const upgraded = useRef(false);
+  const tickErrors = useRef(0);
+  const captureTimer = useRef<number | null>(null);
+  const attemptRef = useRef(0);
+  // Mirror from the camera the phone actually opened; it can ignore the facing mode that was asked for.
+  const mirrored = (appliedFacing ?? facing) === "user";
 
   useEffect(() => {
     let cancelled = false;
@@ -123,7 +152,7 @@ export function EyeCamera({
       try {
         current = await navigator.mediaDevices.getUserMedia({
           audio: false,
-          video: { facingMode: { ideal: facing }, width: { ideal: 3840 }, height: { ideal: 2160 } },
+          video: { facingMode: { ideal: facing }, width: { ideal: START_RES.width }, height: { ideal: START_RES.height } },
         });
         if (cancelled) return current.getTracks().forEach((t) => t.stop());
         const track = current.getVideoTracks()[0];
@@ -144,6 +173,10 @@ export function EyeCamera({
         if (Object.keys(keepAdjusting).length) await track.applyConstraints({ advanced: [keepAdjusting as MediaTrackConstraintSet] }).catch(() => {});
         setZoom((settings as { zoom?: number }).zoom ?? caps.zoom?.min ?? 1);
         setResolution(settings.width && settings.height ? `${settings.width}×${settings.height}` : "");
+        const applied = (settings as { facingMode?: string }).facingMode;
+        setAppliedFacing(applied === "user" || applied === "environment" ? applied : null);
+        const focusMin = (caps as { focusDistance?: { min?: number } }).focusDistance?.min;
+        setFocusFar(typeof focusMin === "number" && focusMin > 0.12 ? focusMin : null);
         setStream(current);
         loadFaceModel().catch(() => {});
       } catch (e) {
@@ -168,19 +201,76 @@ export function EyeCamera({
     };
   }, [facing, attempt]);
 
+  // A camera can open and still send no picture (or the browser can refuse to play it until a tap). Nothing is
+  // measured and the shutter stays off until a real frame arrives; if none does, the person gets ways out.
   useEffect(() => {
-    const video = videoRef.current;
+    const video = videoRef.current as (HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number }) | null;
     if (!video || !stream) return;
+    let done = false;
+    setPreviewReady(false);
+    setPreviewStalled(false);
     video.srcObject = stream;
-    video.play().catch(() => {});
+    const ready = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      setPreviewReady(true);
+      setPreviewStalled(false);
+    };
+    const timer = window.setTimeout(() => !done && setPreviewStalled(true), FIRST_FRAME_MS);
+    const watch = () => {
+      if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(ready);
+      else {
+        const check = () => (video.videoWidth > 0 && video.readyState >= 2 ? ready() : !done && requestAnimationFrame(check));
+        check();
+      }
+    };
+    video.play().then(watch, () => {
+      setPreviewStalled(true);
+      watch();
+    });
+    return () => {
+      done = true;
+      window.clearTimeout(timer);
+    };
   }, [stream]);
+
+  // The oval is drawn from the same rectangle the photo is cropped to (guideRect), which also keeps it inside short
+  // landscape screens. Turning the phone drops any frame picked before, since its crop no longer matches.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const ro = new ResizeObserver(() => {
+      setViewSize({ w: view.clientWidth, h: view.clientHeight });
+      best.current = null;
+      goodTicks.current = 0;
+      eyeRef.current = null;
+    });
+    ro.observe(view);
+    return () => ro.disconnect();
+  }, []);
+
+  const tapToStart = () => {
+    videoRef.current?.play().catch(() => {});
+  };
 
   const tickRef = useRef<() => void>(() => {});
   useEffect(() => {
     if (!stream) return;
     let id = 0;
     const loop = () => {
-      tickRef.current();
+      const started = performance.now();
+      try {
+        tickRef.current();
+        tickErrors.current = 0;
+      } catch (e) {
+        console.error("camera check failed", e);
+        if (++tickErrors.current >= MAX_TICK_ERRORS) {
+          setError("Something went wrong with the camera view. Try again, or take the photo with your phone's camera instead.");
+          return;
+        }
+      }
+      tickMs.current = tickMs.current * 0.8 + (performance.now() - started) * 0.2;
       id = window.setTimeout(loop, TICK_MS);
     };
     id = window.setTimeout(loop, TICK_MS);
@@ -189,6 +279,7 @@ export function EyeCamera({
       prevPixels.current = null;
       best.current = null;
       goodTicks.current = 0;
+      lastMedia.current = null;
     };
   }, [stream]);
 
@@ -224,37 +315,72 @@ export function EyeCamera({
     [stream],
   );
 
-  const finishCapture = useCallback(() => {
-    const video = videoRef.current;
-    const view = viewRef.current;
-    capturingRef.current = false;
-    setCapturing(false);
-    if (!video?.videoWidth || !view) return;
-    const now = performance.now();
-    const kept = best.current && now - best.current.at < BEST_WINDOW_MS + BURST_MS ? best.current : null;
-    const frame = kept?.frame ?? grabGuide(video, view.clientWidth, view.clientHeight, mirrored);
-    const burst = framesSeen.current.filter((t) => now - t < BEST_WINDOW_MS + BURST_MS).length || 1;
-    best.current = null;
-    goodTicks.current = 0;
-    setAutoHold(0);
-    if (torchOn) void setTorch(false);
-    navigator.vibrate?.(30);
-    const seen = eyeRef.current && now - eyeRef.current.at < EYE_STALE_MS ? eyeRef.current.m.iris : null;
-    onCapture(photoFromFrame(frame, burst, seen));
-  }, [mirrored, onCapture, setTorch, torchOn]);
+  const finishCapture = useCallback(
+    async (attempt: number) => {
+      captureTimer.current = null;
+      const video = videoRef.current;
+      const view = viewRef.current;
+      if (attempt !== attemptRef.current || !video?.videoWidth || !view) {
+        capturingRef.current = false;
+        setCapturing(false);
+        return;
+      }
+      const now = performance.now();
+      const kept = best.current && now - best.current.at < BEST_WINDOW_MS + BURST_MS ? best.current : null;
+      const frame = kept?.frame ?? grabGuide(video, view.clientWidth, view.clientHeight, mirrored);
+      // The eye position goes with the frame it was measured on, never a newer one.
+      const iris = kept ? kept.iris : eyeFresh(now) ? eyeRef.current!.m.iris : null;
+      const burst = framesSeen.current.filter((t) => now - t < BEST_WINDOW_MS + BURST_MS).length || 1;
+      best.current = null;
+      goodTicks.current = 0;
+      setAutoHold(0);
+      if (torchOn) void setTorch(false);
+      navigator.vibrate?.(30);
+      try {
+        const photo = await photoFromFrame(frame, burst, iris);
+        if (attempt !== attemptRef.current) return releasePhoto(photo);
+        onCapture(photo);
+      } catch (e) {
+        console.error("photo capture failed", e);
+        if (attempt === attemptRef.current) setError("The photo couldn't be saved on this phone. Try again, or use your phone's camera instead.");
+      } finally {
+        if (attempt === attemptRef.current) {
+          capturingRef.current = false;
+          setCapturing(false);
+        }
+      }
+    },
+    [mirrored, onCapture, setTorch, torchOn],
+  );
 
   const capture = useCallback(() => {
-    if (capturingRef.current || !videoRef.current?.videoWidth) return;
+    if (capturingRef.current || !previewReady || !videoRef.current?.videoWidth) return;
     capturingRef.current = true;
     setCapturing(true);
-    window.setTimeout(finishCapture, BURST_MS);
-  }, [finishCapture]);
+    const attempt = attemptRef.current;
+    captureTimer.current = window.setTimeout(() => void finishCapture(attempt), BURST_MS);
+  }, [finishCapture, previewReady]);
+
+  // Leaving the camera, switching it, or retaking cancels anything still running from the old attempt.
+  useEffect(
+    () => () => {
+      attemptRef.current++;
+      if (captureTimer.current) window.clearTimeout(captureTimer.current);
+      for (const c of bestCanvases.current ?? []) c.width = c.height = 0;
+    },
+    [],
+  );
 
   useEffect(() => {
     tickRef.current = () => {
       const video = videoRef.current;
       const view = viewRef.current;
-      if (!video?.videoWidth || !view) return;
+      if (!previewReady || !video?.videoWidth || !view) return;
+      // Only a new camera frame counts: a stalled or slow camera repeats the last one, and repeats mustn't count
+      // toward the auto-capture hold or the burst.
+      const media = video.currentTime;
+      if (media === lastMedia.current) return;
+      lastMedia.current = media;
       sampleCanvas.current ??= document.createElement("canvas");
       const report = sampleGuide(video, view.clientWidth, view.clientHeight, mirrored, sampleCanvas.current);
       if (!report) return;
@@ -267,23 +393,46 @@ export function EyeCamera({
       setLive({ ...quality, motion, steady });
 
       const g = viewToVideo(guideRect(view.clientWidth, view.clientHeight), view.clientWidth, view.clientHeight, video.videoWidth, video.videoHeight, mirrored);
-      const locked = !!eyeRef.current && now - eyeRef.current.at < EYE_STALE_MS;
+      const locked = eyeFresh(now);
+      let measuredNow: { x: number; y: number; r: number } | null = null;
       if (++tickCount.current % (locked ? EYE_EVERY : EYE_EVERY * 2) === 0) {
         eyeScratch.current ??= document.createElement("canvas");
         const last = locked ? eyeRef.current!.m.iris : null;
-        const m = measureEye(video, { near: last, scratch: eyeScratch.current, region: g, faceModel: false });
+        const follow = !!last && ++measureCount.current % FULL_SEARCH_EVERY !== 0;
+        const m = measureEye(video, { near: last, follow, scratch: eyeScratch.current, region: g, faceModel: false });
         const inside = m && m.iris.x > g.x && m.iris.x < g.x + g.w && m.iris.y > g.y && m.iris.y < g.y + g.h;
-        if (inside) eyeRef.current = { m, at: now };
-        else if (eyeRef.current && now - eyeRef.current.at > EYE_STALE_MS) eyeRef.current = null;
+        if (inside) {
+          eyeRef.current = { m, at: now, misses: 0 };
+          measuredNow = m.iris;
+        }
+        else if (eyeRef.current) eyeRef.current = eyeRef.current.misses + 1 >= EYE_MISSES || !locked ? null : { ...eyeRef.current, misses: eyeRef.current.misses + 1 };
         setEye(eyeRef.current ? { m: eyeRef.current.m, videoW: video.videoWidth, videoH: video.videoHeight, viewW: view.clientWidth, viewH: view.clientHeight } : null);
       }
-      const eyeSeen = !!eyeRef.current && now - eyeRef.current.at < EYE_STALE_MS;
+      const eyeSeen = eyeFresh(now);
 
       framesSeen.current = [...framesSeen.current.filter((t) => now - t < BEST_WINDOW_MS + BURST_MS), now];
       const score = quality.sharpness * (steady ? 1 : 0.5) * (quality.issues.includes("too_dark") || quality.issues.includes("glare") ? 0.6 : 1);
+      // Two reusable canvases: the kept best frame and a spare that the next better frame is drawn into.
       const kept = best.current;
       if (!kept || now - kept.at > BEST_WINDOW_MS || score > kept.score) {
-        best.current = { frame: grabGuide(video, view.clientWidth, view.clientHeight, mirrored), score, at: now };
+        bestCanvases.current ??= [document.createElement("canvas"), document.createElement("canvas")];
+        const [a, b] = bestCanvases.current;
+        const spare = kept?.frame.canvas === a ? b : a;
+        best.current = { frame: grabGuide(video, view.clientWidth, view.clientHeight, mirrored, spare), score, at: now, iris: measuredNow };
+      }
+
+      // Too few pixels on the eye and a phone that's keeping up: ask the camera for more resolution, once.
+      smallTicks.current = quality.issues.includes("too_small") && eyeSeen ? smallTicks.current + 1 : 0;
+      if (!upgraded.current && smallTicks.current >= UPGRADE_AFTER_TICKS && tickMs.current < FAST_TICK_MS && Math.min(video.videoWidth, video.videoHeight) < 1500) {
+        upgraded.current = true;
+        const t = track();
+        t?.applyConstraints({ width: { ideal: HIGH_RES.width }, height: { ideal: HIGH_RES.height } })
+          .then(() => {
+            const st = t.getSettings();
+            if (st.width && st.height) setResolution(`${st.width}×${st.height}`);
+            best.current = null;
+          })
+          .catch(() => {});
       }
 
       if (controls.exposure && !exposureManual.current && now - exposureAt.current > EXPOSURE_STEP_MS) {
@@ -311,6 +460,14 @@ export function EyeCamera({
   });
 
   function restart(next: Facing) {
+    attemptRef.current++;
+    if (captureTimer.current) window.clearTimeout(captureTimer.current);
+    capturingRef.current = false;
+    setCapturing(false);
+    best.current = null;
+    upgraded.current = false;
+    setPreviewReady(false);
+    setPreviewStalled(false);
     setStarting(true);
     setError(null);
     setTorchOn(false);
@@ -370,7 +527,7 @@ export function EyeCamera({
   const lightOn = screenLight && mirrored;
 
   return (
-    <div className="fixed inset-0 z-[60] flex flex-col bg-black text-white">
+    <div className="fixed inset-0 z-[60] flex flex-col bg-black text-white [@media(orientation:landscape)_and_(max-height:520px)]:flex-row">
       <div ref={viewRef} className="relative flex-1 overflow-hidden" onPointerUp={tapToFocus} data-testid="camera-view">
         <video
           ref={videoRef}
@@ -404,7 +561,14 @@ export function EyeCamera({
             hint.good ? "border-white" : "border-white/50",
             lightOn && (hint.good ? "border-black" : "border-black/40"),
           )}
-          style={{ width: `${GUIDE.width * 100}%`, aspectRatio: `${1 / GUIDE.aspect}`, top: `${GUIDE.centerY * 100}%` }}
+          style={
+            viewSize
+              ? (() => {
+                  const g = guideRect(viewSize.w, viewSize.h);
+                  return { left: g.x + g.w / 2, top: g.y + g.h / 2, width: g.w, height: g.h };
+                })()
+              : { width: `${GUIDE.width * 100}%`, aspectRatio: `${1 / GUIDE.aspect}`, top: `${GUIDE.centerY * 100}%` }
+          }
         />
 
         {focusAt && (
@@ -415,70 +579,95 @@ export function EyeCamera({
           />
         )}
 
-        <div className="absolute inset-x-0 top-0 flex items-start justify-between gap-2 p-4" onPointerUp={(e) => e.stopPropagation()}>
-          <button type="button" onClick={onClose} aria-label="Close camera" className="flex size-10 items-center justify-center rounded-full bg-black/50 backdrop-blur">
-            <X className="size-5" />
+        <div className="@container absolute inset-x-0 top-0 z-20 flex flex-wrap items-start justify-between gap-2 p-4 pt-[max(1rem,env(safe-area-inset-top))]" onPointerUp={(e) => e.stopPropagation()}>
+          <button type="button" onClick={onClose} aria-label="Close camera" className="flex size-12 shrink-0 items-center justify-center rounded-full bg-black/50 backdrop-blur">
+            <X className="size-6" />
           </button>
-          <div className="rounded-2xl bg-black/50 px-3 py-2 text-center text-xs backdrop-blur">
+          {/* With large text there isn't room beside the buttons, so the label takes its own row below them. */}
+          <div className="order-none min-w-0 flex-1 rounded-2xl bg-black/50 px-3 py-2 text-center text-xs backdrop-blur @max-[22rem]:order-last @max-[22rem]:basis-full [@media(max-height:520px)]:[&>p+p]:hidden">
             <p className="font-medium">Fit the {eyeLabel} inside the oval</p>
-            <p className="text-white/70">{facing === "environment" ? "Rear camera · 10–15 cm away" : "Front camera · less detail"}</p>
+            <p className="text-white/70">
+              {(appliedFacing ?? facing) === "environment" ? "Rear camera · 10–15 cm away" : "Front camera · less detail"}
+              {appliedFacing && appliedFacing !== facing ? " (the phone opened this one)" : ""}
+            </p>
           </div>
           <button
             type="button"
             onClick={() => restart(facing === "environment" ? "user" : "environment")}
             aria-label={facing === "environment" ? "Switch to front camera" : "Switch to rear camera"}
-            className="flex size-10 items-center justify-center rounded-full bg-black/50 backdrop-blur"
+            className="flex size-12 shrink-0 items-center justify-center rounded-full bg-black/50 backdrop-blur"
           >
-            <SwitchCamera className="size-5" />
+            <SwitchCamera className="size-6" />
           </button>
         </div>
 
-        {starting && (
-          <div className="absolute inset-0 flex items-center justify-center">
+        {(starting || (stream && !previewReady && !previewStalled && !error)) && (
+          <div className="absolute inset-0 flex items-center justify-center" role="status" aria-label="Starting the camera">
             <Loader2 className="size-8 animate-spin" />
           </div>
         )}
-        {error && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 p-8 text-center" onPointerUp={(e) => e.stopPropagation()}>
+        {(error || (previewStalled && !previewReady)) && (
+          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/80 p-8 text-center" onPointerUp={(e) => e.stopPropagation()}>
             <p role="alert" className="max-w-sm text-sm">
-              {error}
+              {error ?? "The camera opened but the picture hasn't appeared yet."}
             </p>
-            <button type="button" onClick={() => restart(facing)} className="inline-flex items-center gap-2 rounded-xl bg-white px-4 py-2 text-sm font-medium text-black">
-              <RefreshCw className="size-4" /> Try again
+            {!error && (
+              <button type="button" onClick={tapToStart} className="inline-flex h-12 min-w-56 items-center justify-center gap-2 rounded-xl bg-white px-4 text-sm font-medium text-black">
+                <Camera className="size-4" /> Tap to start preview
+              </button>
+            )}
+            <button type="button" onClick={() => restart(facing)} className="inline-flex h-12 min-w-56 items-center justify-center gap-2 rounded-xl border border-white/40 px-4 text-sm font-medium">
+              <RefreshCw className="size-4" /> Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => restart(facing === "environment" ? "user" : "environment")}
+              className="inline-flex h-12 min-w-56 items-center justify-center gap-2 rounded-xl border border-white/40 px-4 text-sm font-medium"
+            >
+              <SwitchCamera className="size-4" /> Switch camera
+            </button>
+            <button type="button" onClick={onUseNative} className="text-sm text-white/80 underline underline-offset-4">
+              Use my phone&apos;s camera app instead
             </button>
           </div>
         )}
       </div>
 
-      <div className="space-y-3 px-4 pb-6 pt-3" style={{ paddingBottom: "max(1.5rem, env(safe-area-inset-bottom))" }}>
-        <div className="flex flex-wrap justify-center gap-2 text-xs" aria-live="polite">
+      {/* Capped so the camera view keeps its room with large text; beside the view on short landscape screens. */}
+      <div
+        className="max-h-[45dvh] shrink-0 space-y-3 overflow-y-auto px-4 pb-6 pt-3 [@media(orientation:landscape)_and_(max-height:520px)]:max-h-none [@media(orientation:landscape)_and_(max-height:520px)]:w-[44%]"
+        style={{ paddingBottom: "max(1.5rem, env(safe-area-inset-bottom))" }}
+      >
+        <div className="grid grid-cols-2 gap-2 text-xs" aria-live="polite">
           <Chip ok={live ? !live.issues.some((i) => i === "too_dark" || i === "too_bright" || i === "glare") : null}>{hint.light}</Chip>
           <Chip ok={live ? !live.issues.includes("blur") : null}>{hint.sharp}</Chip>
           <Chip ok={live ? !!eye : null}>{eye ? (eye.m.pupilMm !== null ? `Pupil ${eye.m.pupilMm.toFixed(1)} mm` : "Eye found") : "Finding eye…"}</Chip>
           <Chip ok={live ? live.steady : null}>{live ? (live.steady ? "Steady" : "Moving") : "Steady …"}</Chip>
         </div>
-        {coach?.distance && (
-          <div className="text-[11px] text-white/70" data-testid="distance-meter">
-            <div className="relative h-2 rounded-full bg-white/15">
-              <div
-                className="absolute inset-y-0 rounded-full bg-emerald-300/40"
-                style={{ left: `${coach.distance.okFrom * 100}%`, width: `${(coach.distance.okTo - coach.distance.okFrom) * 100}%` }}
-              />
-              <span
-                className={cn(
-                  "absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-black transition-[left]",
-                  coach.distance.value >= coach.distance.okFrom && coach.distance.value <= coach.distance.okTo ? "bg-emerald-300" : "bg-white",
-                )}
-                style={{ left: `${coach.distance.value * 100}%` }}
-              />
-            </div>
-            <div className="mt-1 flex justify-between">
-              <span>Too far</span>
-              <span>Good</span>
-              <span>Too close</span>
-            </div>
+        <div className={cn("text-[11px] text-white/70", !coach?.distance && "invisible")} data-testid="distance-meter" aria-hidden={!coach?.distance}>
+          <div className="relative h-2 rounded-full bg-white/15">
+            {coach?.distance && (
+              <>
+                <div
+                  className="absolute inset-y-0 rounded-full bg-emerald-300/40"
+                  style={{ left: `${coach.distance.okFrom * 100}%`, width: `${(coach.distance.okTo - coach.distance.okFrom) * 100}%` }}
+                />
+                <span
+                  className={cn(
+                    "absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-black transition-[left]",
+                    coach.distance.value >= coach.distance.okFrom && coach.distance.value <= coach.distance.okTo ? "bg-emerald-300" : "bg-white",
+                  )}
+                  style={{ left: `${coach.distance.value * 100}%` }}
+                />
+              </>
+            )}
           </div>
-        )}
+          <div className="mt-1 flex justify-between">
+            <span>Too far</span>
+            <span>Good</span>
+            <span>Too close</span>
+          </div>
+        </div>
         <div className="flex items-center gap-3 text-[11px] text-white/70">
           <span className="w-14 shrink-0">Sharpness</span>
           <div className="relative h-1.5 flex-1 rounded-full bg-white/15" aria-label="Live sharpness">
@@ -489,8 +678,15 @@ export function EyeCamera({
             <span className="absolute -top-0.5 h-2.5 w-0.5 rounded bg-white/80" style={{ left: `${100 / 3}%` }} />
           </div>
         </div>
-        <p className="text-center text-xs text-white/70">
-          {autoHold > 0 && !capturing ? "The photo takes itself in a moment…" : (focusNote ?? (coach?.key === "too_dark" || coach?.key === "glare" ? hint.tip : `Fit the ${eyeLabel} in the oval, wide open.`))}
+        <p className="min-h-[2lh] text-center text-xs text-white/70">
+          {autoHold > 0 && !capturing
+            ? "The photo takes itself in a moment…"
+            : (focusNote ??
+              (coach?.key === "too_dark" || coach?.key === "glare"
+                ? hint.tip
+                : focusFar && live?.issues.includes("blur")
+                  ? `This camera can't focus closer than about ${Math.round(focusFar * 100)} cm. Hold it a little further away and add light.`
+                  : `Fit the ${eyeLabel} in the oval, wide open.`))}
         </p>
 
         {controls.zoom && (
@@ -575,8 +771,8 @@ export function EyeCamera({
           <button
             type="button"
             onClick={capture}
-            disabled={!stream || capturing}
-            aria-label="Take photo"
+            disabled={!stream || !previewReady || capturing}
+            aria-label={previewReady ? "Take photo" : "Take photo (waiting for the camera picture)"}
             className="relative flex size-[72px] items-center justify-center rounded-full border-4 border-white/40 bg-white/20 transition active:scale-95 disabled:opacity-60"
           >
             <svg className="absolute inset-[-4px] -rotate-90" viewBox="0 0 72 72" aria-hidden>
@@ -676,7 +872,7 @@ function CoachIcon({ k }: { k: CoachKey }) {
 
 function Chip({ ok, children }: { ok: boolean | null; children: React.ReactNode }) {
   return (
-    <span className={cn("rounded-full px-3 py-1", ok === null ? "bg-white/10 text-white/60" : ok ? "bg-white text-black" : "bg-white/15 text-white")}>{children}</span>
+    <span className={cn("truncate rounded-full px-3 py-1 text-center", ok === null ? "bg-white/10 text-white/60" : ok ? "bg-white text-black" : "bg-white/15 text-white")}>{children}</span>
   );
 }
 

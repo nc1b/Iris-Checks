@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FaceLandmarker } from "@mediapipe/tasks-vision";
+import { createWithFallback, FACE_LANDMARKER_MODEL_URLS, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
 import { Camera, CheckCircle2, CircleDashed, Eye, FlaskConical, Lightbulb, Loader2, PlayCircle, Sun } from "lucide-react";
 import { analyse, PROTOCOLS, type Analysis, type Protocol, type Sample, type StimulusColor } from "@/lib/analysis";
 import { CROP_SIZE, CROP_SPAN, eyeAspectRatio, LANDMARKS, measurePupil } from "@/lib/pupil";
@@ -10,10 +11,6 @@ import type { Participant } from "@/lib/log";
 import { cn } from "@/lib/utils";
 import { Results } from "./results";
 
-const MEDIAPIPE_VERSION = "1.1.1";
-const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`;
-const MODEL_URL =
-  "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
 type Phase = "setup" | "camera" | "countdown" | "testing" | "results";
 
@@ -211,14 +208,12 @@ export default function Scanner() {
     try {
       if (!landmarkerRef.current) {
         const vision = await import("@mediapipe/tasks-vision");
-        const fileset = await vision.FilesetResolver.forVisionTasks(WASM_URL);
-        const make = (delegate: "GPU" | "CPU") =>
-          vision.FaceLandmarker.createFromOptions(fileset, {
-            baseOptions: { modelAssetPath: MODEL_URL, delegate },
-            runningMode: "VIDEO",
-            numFaces: 1,
-          });
-        landmarkerRef.current = await make("GPU").catch(() => make("CPU"));
+        const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+        landmarkerRef.current = (
+          await createWithFallback(FACE_LANDMARKER_MODEL_URLS, (url, delegate) =>
+            vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: url, delegate }, runningMode: "VIDEO", numFaces: 1 }),
+          )
+        ).model;
       }
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },

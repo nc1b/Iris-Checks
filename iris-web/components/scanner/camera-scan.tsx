@@ -1,11 +1,14 @@
 "use client";
 
 import { useAuth } from "@clerk/nextjs";
-import type { FaceLandmarker } from "@mediapipe/tasks-vision";
-import { ArrowLeft, Camera, Check, CircleDashed, Hand, Loader2, RotateCcw, Save, Volume2, VolumeX, X } from "lucide-react";
+import type { FaceLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
+import { createWithFallback, FACE_LANDMARKER_MODEL_URLS, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
+import { AlertTriangle, ArrowLeft, Camera, Check, CheckCircle2, CircleDashed, Hand, Loader2, RotateCcw, Save, Volume2, VolumeX, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { cameraSupportServer, cameraSupportSnapshot, noSubscribe, type CameraSupport } from "@/lib/browser-support";
+import { SupportNotice } from "./support-notice";
 import { CHECK_VIEWS, overallSummary, StatusBadge, statusMeaning, usualRange } from "@/components/dashboard/status";
 import type { StimulusColor } from "@/lib/analysis";
 import {
@@ -15,6 +18,7 @@ import {
   EYE_PROTOCOL,
   FLASH_DARK_TOP,
   frameChecks,
+  irisWindow,
   IMAGE_SIDE,
   LIGHT,
   LineUpHold,
@@ -27,6 +31,7 @@ import {
   recordFrame,
   SCREEN_LIGHT,
   Steadiness,
+  Throttled,
   type CameraScanResult,
   type EyeRecording,
   type ImageSide,
@@ -37,30 +42,55 @@ import { SCAN_STEPS } from "@/lib/checks";
 import {
   captureEyePhoto,
   embedEyePhoto,
-  loadEyeEmbedder,
   type PhotoCondition,
   type PhotoMatchResponse,
 } from "@/lib/eye-photo";
 import type { Scan, ScanMetrics } from "@/lib/dashboard-types";
 import { eyeAspectRatio, LANDMARKS } from "@/lib/pupil";
 import { IRIS_DIAMETER_MM } from "@/lib/reference";
-import { rateScan } from "@/lib/scan-rating";
+import { HAZE, rateScan } from "@/lib/scan-rating";
 import { greyFrame, type IrisGuess } from "@/lib/eye-search";
 import { EyeTracker, readEye, type EyeReading, type FaceEye, type FrameSource } from "@/lib/eye-tracker";
 import { cn } from "@/lib/utils";
+import { queueScan } from "@/lib/pending-scans";
 import { PhotoMatch, type PhotoState } from "./photo-match";
 
-const MEDIAPIPE_VERSION = "1.1.1";
-const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`;
-const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
-const FAR_IRIS_PX = 11;
 const MANUAL_START_MS = 6000;
+const SAVE_TIMEOUT_MS = 20_000;
+
+function newSubmissionId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+// No new camera frame for this long while recording means the phone paused us (a call, the screen locking, the
+// app in the background, or the camera muted); that eye is recorded again rather than analysed with a hole in it.
+const STALL_MS = 600;
+const FIRST_FRAME_MS = 6000;
+// After this many good frames in a row, an earlier frame-processing error is forgotten.
+const ERROR_RESET_FRAMES = 30;
 const TRACK_WINDOW = 30;
+const FACE_REUSE_MS = 700;
+const FACE_MAX_GAP_MS = 500;
 const RING = { x: 0.5, y: 0.22, radius: 0.18 };
 const IRIS_IN_RING = 0.4;
 
 type Phase = "intro" | "loading" | "align" | "countdown" | "recording" | "results";
+
+type StepStatus = "waiting" | "ok" | "error";
+type Startup = { camera: StepStatus; model: StepStatus; frame: StepStatus };
+const STARTUP_IDLE: Startup = { camera: "waiting", model: "waiting", frame: "waiting" };
+
+type VideoFrameMeta = { presentedFrames?: number; captureTime?: number; expectedDisplayTime?: number; mediaTime?: number };
+type VideoWithFrames = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: (now: number, meta: VideoFrameMeta) => void) => number;
+  cancelVideoFrameCallback?: (id: number) => void;
+};
+type Loop = { kind: "vfc" | "raf"; id: number };
 
 type Align = {
   found: boolean;
@@ -108,6 +138,7 @@ export function CameraScan() {
   const [phase, setPhase] = useState<Phase>("intro");
   const [eye, setEye] = useState<PersonEye>("right");
   const [consent, setConsent] = useState(false);
+  const support = useSyncExternalStore(noSubscribe, cameraSupportSnapshot, cameraSupportServer);
   const [error, setError] = useState<string | null>(null);
   const [waitingForCamera, setWaitingForCamera] = useState(false);
   const [align, setAlign] = useState<Align>(EMPTY_ALIGN);
@@ -118,16 +149,32 @@ export function CameraScan() {
   const [result, setResult] = useState<CameraScanResult | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [queued, setQueued] = useState(false);
+  // The saved scan, once saved. A photo match still running at that point is added to this same scan when it ends.
+  const [saved, setSaved] = useState<{ id: string; match: "pending" | "added" | "failed" | "none" } | null>(null);
+  const submissionRef = useRef<string>("");
   const [voice, setVoice] = useState(true);
   const [photo, setPhoto] = useState<PhotoState>({ status: "none" });
+  const [startup, setStartup] = useState<Startup>(STARTUP_IDLE);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const cropRef = useRef<HTMLCanvasElement | null>(null);
   const landmarkerRef = useRef<FaceLandmarker | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const loopRef = useRef<number | null>(null);
+  const loopRef = useRef<Loop | null>(null);
   const lastTsRef = useRef(0);
+  const lastMediaRef = useRef<number | null>(null);
+  const lastFrameAtRef = useRef(0);
+  const frameIdRef = useRef(0);
+  const attemptRef = useRef(0);
+  const onlyEyeRef = useRef<PersonEye | null>(null);
+  const errorsRef = useRef({ count: 0, good: 0, restarted: false });
+  const delegateRef = useRef<"GPU" | "CPU">("GPU");
+  const flashElRef = useRef<HTMLDivElement>(null);
+  const flashTimesRef = useRef<{ on: number | null; off: number | null }>({ on: null, off: null });
+  const watchdogRef = useRef<number | null>(null);
   const phaseRef = useRef<Phase>("intro");
   const eyeRef = useRef<PersonEye>("right");
   const holdRef = useRef(new LineUpHold());
@@ -146,7 +193,7 @@ export function CameraScan() {
   const frameCountRef = useRef(0);
   const recordingRef = useRef<RecordingState | null>(null);
   const recordingsRef = useRef<Record<PersonEye, EyeRecording | null>>({ right: null, left: null });
-  const frameRef = useRef<() => void>(() => {});
+  const frameRef = useRef<(f: { now: number; meta?: VideoFrameMeta }) => void>(() => {});
   const timersRef = useRef<number[]>([]);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const voiceRef = useRef(true);
@@ -178,16 +225,41 @@ export function CameraScan() {
     timersRef.current = [];
   }, []);
 
-  const stopCamera = useCallback(() => {
-    if (loopRef.current !== null) cancelAnimationFrame(loopRef.current);
+  const cancelLoop = useCallback(() => {
+    const loop = loopRef.current;
     loopRef.current = null;
-    streamRef.current?.getTracks().forEach((t) => t.stop());
+    if (!loop) return;
+    if (loop.kind === "vfc") (videoRef.current as VideoWithFrames | null)?.cancelVideoFrameCallback?.(loop.id);
+    else cancelAnimationFrame(loop.id);
+  }, []);
+
+  const setFlashNow = useCallback((color: StimulusColor | null) => {
+    const el = flashElRef.current;
+    if (el) el.style.background = color ? `linear-gradient(#000 ${FLASH_DARK_TOP * 100}%, ${STIM_BG[color]} ${FLASH_DARK_TOP * 100}%)` : "#000";
+    setFlash(color);
+  }, []);
+
+  const stopWatchdog = useCallback(() => {
+    if (watchdogRef.current !== null) window.clearInterval(watchdogRef.current);
+    watchdogRef.current = null;
+  }, []);
+
+  const stopCamera = useCallback(() => {
+    cancelLoop();
+    stopWatchdog();
+    streamRef.current?.getTracks().forEach((t) => {
+      t.onended = null;
+      t.onmute = null;
+      t.stop();
+    });
     streamRef.current = null;
+    const video = videoRef.current;
+    if (video) video.srcObject = null;
     clearTimers();
     wakeLockRef.current?.release().catch(() => {});
     wakeLockRef.current = null;
     if (typeof document !== "undefined" && document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  }, [clearTimers]);
+  }, [cancelLoop, clearTimers, stopWatchdog]);
 
   useEffect(
     () => () => {
@@ -284,6 +356,7 @@ export function CameraScan() {
       steadyRef.current.reset();
       stableRef.current.reset();
       trackerRef.current.reset();
+      faceRef.current.reset();
       otherSeenRef.current = 0;
       trackRef.current = [];
       pupilMmRef.current = null;
@@ -335,24 +408,89 @@ export function CameraScan() {
   const finishEye = useCallback(() => {
     const current = recordingRef.current;
     recordingRef.current = null;
-    setFlash(null);
+    stopWatchdog();
+    setFlashNow(null);
     if (!current) return;
     current.rec.screen = screenRef.current;
+    current.rec.flash = { ...flashTimesRef.current };
     recordingsRef.current[current.eye] = current.rec;
     const size = recordedIrisPx(current.rec, IMAGE_SIDE[current.eye]);
     if (current.eye === EYE_ORDER[0]) firstEyeRef.current = size === null ? null : { irisR: size };
-    const next = EYE_ORDER[EYE_ORDER.indexOf(current.eye) + 1];
+    const next = onlyEyeRef.current ? null : EYE_ORDER[EYE_ORDER.indexOf(current.eye) + 1];
+    onlyEyeRef.current = null;
+    setNotice(null);
     if (next) {
       enterAlign(next);
       return;
     }
     stopCamera();
+    submissionRef.current = newSubmissionId();
+    setSaved(null);
     setResult(combineEyes(recordingsRef.current));
     void runPhotoMatch();
     phaseRef.current = "results";
     setPhase("results");
     say("Scan complete.");
-  }, [enterAlign, runPhotoMatch, say, stopCamera]);
+  }, [enterAlign, runPhotoMatch, say, setFlashNow, stopCamera, stopWatchdog]);
+
+  const finishRef = useRef(finishEye);
+  useEffect(() => {
+    finishRef.current = finishEye;
+  }, [finishEye]);
+
+  // Something paused the recording (a call, the screen locking, switching apps, the camera muting, or the phone
+  // stalling). The half-recorded eye is thrown away and that eye is lined up again; the other eye's recording stays.
+  const interrupt = useCallback(
+    (reason: string) => {
+      const eyeNow = recordingRef.current?.eye ?? eyeRef.current;
+      recordingRef.current = null;
+      stopWatchdog();
+      clearTimers();
+      setFlashNow(null);
+      setNotice(reason);
+      if (streamRef.current) enterAlign(eyeNow);
+      else {
+        phaseRef.current = "intro";
+        setPhase("intro");
+      }
+    },
+    [clearTimers, enterAlign, setFlashNow, stopWatchdog],
+  );
+
+  // The flash runs on its own timers, separate from the camera loop, so a slow frame can't delay it. Each change is
+  // written straight to the overlay, and the time of the next paint is kept as when it was actually shown.
+  const startRecording = useCallback(() => {
+    const start = performance.now();
+    const stim = EYE_PROTOCOL.stimuli[0];
+    recordingRef.current = { start, eye: eyeRef.current, rec: { samples: [], haze: [] } };
+    flashTimesRef.current = { on: null, off: null };
+    lastFrameAtRef.current = start;
+    setProgress(0);
+    setNotice(null);
+    phaseRef.current = "recording";
+    setPhase("recording");
+    const at = (seconds: number, fn: () => void) => timersRef.current.push(window.setTimeout(fn, Math.max(0, start + seconds * 1000 - performance.now())));
+    at(stim.onset, () => {
+      setFlashNow(stim.color);
+      requestAnimationFrame((t) => {
+        flashTimesRef.current.on = Math.max(0, (t - start) / 1000);
+        if (debug) console.info(`[iris] flash painted at ${flashTimesRef.current.on.toFixed(3)} s (asked for ${stim.onset} s), clock ${t.toFixed(1)} ms`);
+      });
+    });
+    at(stim.offset, () => {
+      setFlashNow(null);
+      requestAnimationFrame((t) => {
+        flashTimesRef.current.off = Math.max(0, (t - start) / 1000);
+        if (debug) console.info(`[iris] flash removed at ${flashTimesRef.current.off.toFixed(3)} s (asked for ${stim.offset} s), clock ${t.toFixed(1)} ms`);
+      });
+    });
+    at(EYE_PROTOCOL.duration, () => finishRef.current());
+    stopWatchdog();
+    watchdogRef.current = window.setInterval(() => {
+      if (phaseRef.current === "recording" && performance.now() - lastFrameAtRef.current > STALL_MS)
+        interrupt(`The recording was interrupted, so let's do your ${eyeRef.current} eye again. Keep Iris open and hold still until it finishes.`);
+    }, 200);
+  }, [debug, interrupt, setFlashNow, stopWatchdog]);
 
   const startCountdown = useCallback(() => {
     if (phaseRef.current !== "align") return;
@@ -363,29 +501,98 @@ export function CameraScan() {
     document.documentElement.requestFullscreen?.().catch(() => {});
     say("Hold still. Look at the dot.");
     [2, 1].forEach((n, i) => timersRef.current.push(window.setTimeout(() => setCountdown(n), (i + 1) * 1000)));
-    timersRef.current.push(
-      window.setTimeout(() => {
-        recordingRef.current = { start: performance.now(), eye: eyeRef.current, rec: { samples: [], haze: [] } };
-        setProgress(0);
-        phaseRef.current = "recording";
-        setPhase("recording");
-      }, 3000),
-    );
-  }, [clearTimers, say]);
+    timersRef.current.push(window.setTimeout(() => startRecording(), 3000));
+  }, [clearTimers, say, startRecording]);
 
-  const frame = useCallback(() => {
-    const video = videoRef.current;
-    const landmarker = landmarkerRef.current;
-    if (!video || !landmarker || !streamRef.current) return;
+  const faceRef = useRef(new Throttled<NormalizedLandmark[] | undefined>(FACE_REUSE_MS, FACE_MAX_GAP_MS));
 
+  const scheduleFrame = useCallback(() => {
+    const video = videoRef.current as VideoWithFrames | null;
+    if (!video || !streamRef.current || loopRef.current) return;
+    // requestVideoFrameCallback runs once per new camera frame, with the camera's own frame number and capture
+    // time. Where it's missing, the display-refresh loop skips frames the camera hasn't replaced yet.
+    if (video.requestVideoFrameCallback) {
+      const id = video.requestVideoFrameCallback((now, meta) => {
+        loopRef.current = null;
+        frameRef.current({ now, meta });
+      });
+      loopRef.current = { kind: "vfc", id };
+    } else {
+      const id = requestAnimationFrame((now) => {
+        loopRef.current = null;
+        frameRef.current({ now });
+      });
+      loopRef.current = { kind: "raf", id };
+    }
+  }, []);
+
+  const failFrames = useCallback(
+    (e: unknown) => {
+      console.error("scan frame failed", e);
+      const errs = errorsRef.current;
+      errs.count++;
+      errs.good = 0;
+      if (phaseRef.current === "recording" || phaseRef.current === "countdown") interrupt("Something went wrong while measuring, so let's redo this eye.");
+      // One restart on the CPU (the GPU path is the usual cause on older phones); after that, stop and say so.
+      if (!errs.restarted && delegateRef.current === "GPU") {
+        errs.restarted = true;
+        const old = landmarkerRef.current;
+        landmarkerRef.current = null;
+        old?.close();
+        void (async () => {
+          try {
+            const vision = await import("@mediapipe/tasks-vision");
+            const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+            landmarkerRef.current = (
+              await createWithFallback(FACE_LANDMARKER_MODEL_URLS.slice(), (url) =>
+                vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: url, delegate: "CPU" }, runningMode: "VIDEO", numFaces: 1 }),
+              )
+            ).model;
+            delegateRef.current = "CPU";
+            scheduleFrame();
+          } catch (err) {
+            console.error("tracker restart failed", err);
+            stopCamera();
+            phaseRef.current = "intro";
+            setPhase("intro");
+            setError("The eye tracker stopped working on this phone. Close other apps and try again.");
+          }
+        })();
+        return false;
+      }
+      if (errs.count >= 3) {
+        stopCamera();
+        phaseRef.current = "intro";
+        setPhase("intro");
+        setError("The eye tracker stopped working on this phone. Close other apps and try again.");
+        return false;
+      }
+      return true;
+    },
+    [interrupt, scheduleFrame, stopCamera],
+  );
+
+  function processFrame(video: HTMLVideoElement, landmarker: FaceLandmarker, now: number, meta?: VideoFrameMeta): boolean {
     if (video.readyState >= 2 && video.videoWidth > 0) {
+      // Without requestVideoFrameCallback, the same camera frame can come round several times on a fast screen.
+      if (!meta) {
+        const media = video.currentTime;
+        if (media === lastMediaRef.current) return true;
+        lastMediaRef.current = media;
+      }
+      const frameId = meta?.presentedFrames ?? ++frameIdRef.current;
       const vw = video.videoWidth;
       const vh = video.videoHeight;
-      let ts = performance.now();
+      let ts = meta?.captureTime && meta.captureTime > 0 && meta.captureTime <= now + 50 ? meta.captureTime : now;
       if (ts <= lastTsRef.current) ts = lastTsRef.current + 1;
       lastTsRef.current = ts;
-      const lm = landmarker.detectForVideo(video, ts).faceLandmarks?.[0];
+      lastFrameAtRef.current = performance.now();
+      const errs = errorsRef.current;
+      if (++errs.good >= ERROR_RESET_FRAMES) errs.count = 0;
       const current = phaseRef.current;
+      // The face model is the slowest step (10 ms on a fast phone, 150 ms or more without a GPU) and the iris
+      // tracker can follow a locked eye on its own, so the model runs on a time budget and not while recording.
+      const lm = current === "recording" ? faceRef.current.last(ts) : faceRef.current.run(ts, () => landmarker.detectForVideo(video, ts).faceLandmarks?.[0]);
       const targetEye = recordingRef.current?.eye ?? eyeRef.current;
       const targetSide = IMAGE_SIDE[targetEye];
       const has = !!lm && lm.length >= 478;
@@ -405,17 +612,16 @@ export function CameraScan() {
       const rec = recordingRef.current;
       if (current === "recording" && rec) {
         const t = (ts - rec.start) / 1000;
-        const stim = EYE_PROTOCOL.stimuli.find((s) => t >= s.onset && t < s.offset);
-        setFlash(stim ? stim.color : null);
-        setProgress(Math.min(1, t / EYE_PROTOCOL.duration));
-        recordFrame(rec, t, target, targetSide);
-        if (t >= EYE_PROTOCOL.duration) finishEye();
+        const { on, off } = flashTimesRef.current;
+        const lit = on !== null && t >= on && (off === null || t < off);
+        if (frameCountRef.current++ % 3 === 0) setProgress(Math.min(1, t / EYE_PROTOCOL.duration));
+        if (t >= 0 && t < EYE_PROTOCOL.duration) recordFrame(rec, t, target, targetSide, frameId, lit);
       } else if (current === "align") {
         const otherSide = IMAGE_SIDE[OTHER_EYE[targetEye]];
         const other = has ? readEye(src, landmarkIris(lm, otherSide, vw, vh), faceEye(lm, otherSide, vw, vh), false) : null;
         const second = targetEye !== EYE_ORDER[0];
         const match = second ? (firstEyeRef.current?.irisR ?? null) : null;
-        const checks = frameChecks(target, match);
+        const checks = frameChecks(target, match, { w: vw, h: vh });
         const steady = steadyRef.current.update(ts / 1000, target);
         const sharp = stableRef.current.update(ts / 1000, target) && checks.sharp;
         const otherVisible = !!other && other.ear >= 0.15 && Number.isFinite(other.pupilR) && other.contrast >= CLOSE_UP.minContrast && other.coverage >= CLOSE_UP.minCoverage;
@@ -431,14 +637,15 @@ export function CameraScan() {
         screenRef.current = nextScreenLight(screenRef.current, lightLevel, second);
 
         const irisR = target?.irisR ?? 0;
-        const nearEnough = match ? match * (1 - MATCH_DISTANCE) : CLOSE_UP.minIrisPx;
+        const size = irisWindow(vw, vh);
+        const nearEnough = match ? match * (1 - MATCH_DISTANCE) : size.min;
         const next: Align = {
           found: !!target,
           centered: !!target && inRing(target, vw, vh, overlayRef.current),
           distance: checks.distance,
           matching: match !== null,
           pupilUnseen: false,
-          closeness: Math.min(1, Math.max(0, (irisR - FAR_IRIS_PX) / (nearEnough - FAR_IRIS_PX))),
+          closeness: Math.min(1, Math.max(0, (irisR - size.far) / (nearEnough - size.far))),
           open: checks.open,
           sharp,
           covered: otherSeenRef.current < CLOSE_UP.uncoveredFrames,
@@ -461,7 +668,7 @@ export function CameraScan() {
             if (canvas) eyePhotosRef.current[targetEye] = { canvas, score, at: ts };
           }
         }
-        next.hold = Math.min(1, holdRef.current.frames / CLOSE_UP.holdFrames);
+        next.hold = holdRef.current.progress;
         drawOverlay(target, other, good, vw, vh);
         if (debug && frameCountRef.current % 2 === 0) drawDebug(debugRef.current, target);
         if (++frameCountRef.current % 3 === 0 || good !== (align.hold > 0)) {
@@ -471,118 +678,333 @@ export function CameraScan() {
         if (holdRef.current.done) startCountdown();
       }
     }
-    loopRef.current = requestAnimationFrame(() => frameRef.current());
-  }, [align.hold, debug, drawOverlay, finishEye, frameSource, startCountdown]);
+    return true;
+  }
+
+  // Read through frameRef by the camera loop, so it always sees the latest state.
+  const frame = ({ now, meta }: { now: number; meta?: VideoFrameMeta }) => {
+    const video = videoRef.current;
+    const landmarker = landmarkerRef.current;
+    if (!video || !streamRef.current) return;
+    if (!landmarker) return; // a tracker restart reschedules the loop when it's ready
+    let keepGoing = true;
+    try {
+      keepGoing = processFrame(video, landmarker, now, meta);
+    } catch (e) {
+      keepGoing = failFrames(e);
+    }
+    if (keepGoing) scheduleFrame();
+  };
 
   useEffect(() => {
     frameRef.current = frame;
-  }, [frame]);
+  });
 
-  const openCamera = useCallback(async () => {
-    setError(null);
-    setPhase("loading");
-    recordingsRef.current = { right: null, left: null };
-    eyePhotosRef.current = { right: null, left: null };
-    firstEyeRef.current = null;
-    screenRef.current = 0;
-    setScreen(0);
-    setPhoto({ status: "none" });
-    setResult(null);
-    setSaveError(null);
-    let streamPromise: Promise<MediaStream> | null = null;
-    setWaitingForCamera(false);
-    const permissionHint = window.setTimeout(() => setWaitingForCamera(true), 2500);
-    try {
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error("unsupported");
-      streamPromise = navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+  const requestWakeLock = useCallback(() => {
+    if (wakeLockRef.current || document.visibilityState !== "visible" || !navigator.wakeLock) return;
+    navigator.wakeLock.request("screen").then(
+      (lock) => {
+        wakeLockRef.current = lock;
+        lock.addEventListener("release", () => {
+          if (wakeLockRef.current === lock) wakeLockRef.current = null;
+        });
+      },
+      () => {},
+    );
+  }, []);
+
+  const loadTracker = useCallback(async () => {
+    if (landmarkerRef.current) return;
+    const vision = await import("@mediapipe/tasks-vision");
+    const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+    const { model, delegate } = await createWithFallback(FACE_LANDMARKER_MODEL_URLS, (url, d) =>
+      vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: url, delegate: d }, runningMode: "VIDEO", numFaces: 1 }),
+    );
+    delegateRef.current = delegate;
+    landmarkerRef.current = model;
+  }, []);
+
+  // `only` re-records one eye and keeps the other eye's recording.
+  const openCamera = useCallback(
+    async (only?: PersonEye) => {
+      const attempt = ++attemptRef.current;
+      const current = () => attemptRef.current === attempt;
+      stopCamera();
+      setError(null);
+      setNotice(null);
+      setStartup(STARTUP_IDLE);
+      phaseRef.current = "loading";
+      setPhase("loading");
+      onlyEyeRef.current = only ?? null;
+      if (only) {
+        recordingsRef.current = { ...recordingsRef.current, [only]: null };
+        eyePhotosRef.current = { ...eyePhotosRef.current, [only]: null };
+        const kept = recordingsRef.current[OTHER_EYE[only]];
+        const size = kept ? recordedIrisPx(kept, IMAGE_SIDE[OTHER_EYE[only]]) : null;
+        firstEyeRef.current = only === EYE_ORDER[0] || size === null ? null : { irisR: size };
+      } else {
+        recordingsRef.current = { right: null, left: null };
+        eyePhotosRef.current = { right: null, left: null };
+        firstEyeRef.current = null;
+        screenRef.current = 0;
+        setScreen(0);
+      }
+      errorsRef.current = { count: 0, good: 0, restarted: false };
+      setPhoto({ status: "none" });
+      setResult(null);
+      setSaveError(null);
+      setQueued(false);
+      setWaitingForCamera(false);
+      const permissionHint = window.setTimeout(() => current() && setWaitingForCamera(true), 2500);
+      const fail = (message: string) => {
+        window.clearTimeout(permissionHint);
+        if (!current()) return;
+        stopCamera();
+        setWaitingForCamera(false);
+        phaseRef.current = "intro";
+        setPhase("intro");
+        setError(message);
+      };
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setStartup((s) => ({ ...s, camera: "error" }));
+        return fail("This browser can't open the camera. Open irischecks.app in Safari or Chrome on your phone (not inside another app's browser).");
+      }
+      // The camera request and the tracker download run side by side and are reported separately, so a slow
+      // download doesn't look like a stuck permission prompt and each has its own fix.
+      const streamPromise = navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
         audio: false,
       });
-      streamPromise.then(
-        () => {
-          window.clearTimeout(permissionHint);
-          setWaitingForCamera(false);
-        },
-        () => {},
-      );
-      if (!landmarkerRef.current) {
-        const vision = await import("@mediapipe/tasks-vision");
-        const fileset = await vision.FilesetResolver.forVisionTasks(WASM_URL);
-        const make = (delegate: "GPU" | "CPU") =>
-          vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: MODEL_URL, delegate }, runningMode: "VIDEO", numFaces: 1 });
-        landmarkerRef.current = await make("GPU").catch(() => make("CPU"));
-      }
-      const stream = await streamPromise;
-      await sharpenCamera(stream.getVideoTracks()[0]);
-      loadEyeEmbedder().catch(() => {});
-      streamRef.current = stream;
-      enterAlign("right");
-    } catch (e) {
-      const name = e instanceof Error ? `${e.name} ${e.message}` : String(e);
-      console.error("camera scan failed to start", e);
-      window.clearTimeout(permissionHint);
-      setWaitingForCamera(false);
-      stopCamera();
-      streamPromise?.then((s) => s.getTracks().forEach((t) => t.stop()), () => {});
-      setPhase("intro");
-      setError(
-        /NotAllowed|Permission|Security/i.test(name)
-          ? "Camera access was blocked. Allow the camera for this site in your browser settings, then try again."
-          : /unsupported/i.test(name)
-            ? "This browser can't open the camera. Use Chrome or Safari on your phone."
+      const trackerPromise = loadTracker();
+      let stream: MediaStream;
+      try {
+        stream = await streamPromise;
+      } catch (e) {
+        const name = e instanceof Error ? `${e.name} ${e.message}` : String(e);
+        console.error("camera request failed", e);
+        setStartup((s) => ({ ...s, camera: "error" }));
+        return fail(
+          /NotAllowed|Permission|Security/i.test(name)
+            ? "Camera access was blocked. Allow the camera for this site in your browser settings, then try again."
             : /NotFound|Overconstrained/i.test(name)
               ? "Iris couldn't find a front camera on this device."
-              : "The scanner couldn't start. Check your internet connection and try again.",
-      );
-    }
-  }, [enterAlign, stopCamera]);
+              : /NotReadable|TrackStart|Abort/i.test(name)
+                ? "Another app is using the camera. Close it, then try again."
+                : "The camera couldn't start. Try again.",
+        );
+      }
+      window.clearTimeout(permissionHint);
+      // Backed out while the permission prompt was open: release the camera at once.
+      if (!current()) return stream.getTracks().forEach((t) => t.stop());
+      setWaitingForCamera(false);
+      setStartup((s) => ({ ...s, camera: "ok" }));
+      streamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+      if (track) {
+        track.onended = () => {
+          if (streamRef.current !== stream) return;
+          fail("The camera was turned off or taken by another app. Tap Start the scan to try again.");
+        };
+        track.onmute = () => {
+          if (phaseRef.current === "recording" || phaseRef.current === "countdown")
+            interrupt(`The camera paused, so let's do your ${eyeRef.current} eye again.`);
+        };
+      }
+      try {
+        await trackerPromise;
+      } catch (e) {
+        console.error("tracker failed to load", e);
+        setStartup((s) => ({ ...s, model: "error" }));
+        return fail("The eye tracker couldn't download. Check your internet connection, then try again.");
+      }
+      if (!current()) return;
+      setStartup((s) => ({ ...s, model: "ok" }));
+      await sharpenCamera(track);
+      if (!current()) return;
+      enterAlign(only ?? "right");
+    },
+    [enterAlign, interrupt, loadTracker, stopCamera],
+  );
 
+  // Once the camera view is on screen: play it, wait for the first real frame (a camera can open and still send
+  // nothing), then start measuring.
   useEffect(() => {
     if (phase !== "align") return;
-    const video = videoRef.current;
+    const video = videoRef.current as VideoWithFrames | null;
     const stream = streamRef.current;
     if (!video || !stream || video.srcObject === stream) return;
+    const attempt = attemptRef.current;
     video.srcObject = stream;
-    video.play().then(
-      () => {
-        navigator.wakeLock?.request("screen").then((l) => (wakeLockRef.current = l), () => {});
-        if (loopRef.current === null) loopRef.current = requestAnimationFrame(() => frameRef.current());
-      },
-      (e) => {
-        console.error("camera preview failed", e);
-        stopCamera();
-        setPhase("intro");
-        setError("The camera preview couldn't start. Try again.");
-      },
+    setStartup((s) => ({ ...s, frame: "waiting" }));
+    let done = false;
+    const fail = (message: string) => {
+      if (done || attemptRef.current !== attempt) return;
+      done = true;
+      setStartup((s) => ({ ...s, frame: "error" }));
+      stopCamera();
+      phaseRef.current = "intro";
+      setPhase("intro");
+      setError(message);
+    };
+    const firstFrame = () => {
+      if (done || attemptRef.current !== attempt) return;
+      done = true;
+      window.clearTimeout(timer);
+      setStartup((s) => ({ ...s, frame: "ok" }));
+      requestWakeLock();
+      lastFrameAtRef.current = performance.now();
+      scheduleFrame();
+    };
+    const timer = window.setTimeout(
+      () => fail("The camera opened but didn't send a picture. Close other apps that might be using it, then try again."),
+      FIRST_FRAME_MS,
     );
-  }, [phase, stopCamera]);
+    const waitForFrame = () => {
+      if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(() => firstFrame());
+      else {
+        const check = () => (video.videoWidth > 0 && video.readyState >= 2 ? firstFrame() : !done && requestAnimationFrame(check));
+        check();
+      }
+    };
+    video.play().then(waitForFrame, (e) => {
+      console.error("camera preview failed", e);
+      // iOS Low Power Mode and some in-app browsers refuse autoplay until the person taps; the first frame timer
+      // still runs, and the frame check starts anyway in case playback begins on its own.
+      waitForFrame();
+    });
+    return () => window.clearTimeout(timer);
+  }, [phase, requestWakeLock, scheduleFrame, stopCamera]);
 
+  // The scan is laid out for a phone held upright (the ring, the flash band and the eye placement). Turned sideways
+  // it asks to be turned back, and a recording in progress is redone for that eye.
+  const sideways = useSyncExternalStore(
+    (cb) => {
+      const mq = window.matchMedia("(orientation: landscape) and (max-height: 520px)");
+      mq.addEventListener("change", cb);
+      return () => mq.removeEventListener("change", cb);
+    },
+    () => window.matchMedia("(orientation: landscape) and (max-height: 520px)").matches,
+    () => false,
+  );
+  useEffect(() => {
+    if (sideways && (phaseRef.current === "recording" || phaseRef.current === "countdown"))
+      interrupt(`The phone was turned, so let's do your ${eyeRef.current} eye again. Hold it upright.`);
+  }, [sideways, interrupt]);
+
+  // Calls, the screen locking and switching apps pause the page. A recording in progress is redone for that eye,
+  // and the screen wake lock (released by the browser when hidden) is taken again on return.
+  useEffect(() => {
+    const onVisibility = () => {
+      const active = phaseRef.current;
+      if (document.visibilityState === "hidden") {
+        if (active === "recording" || active === "countdown") interrupt(`The scan was paused, so let's do your ${eyeRef.current} eye again.`);
+        return;
+      }
+      if (streamRef.current && (active === "align" || active === "countdown" || active === "recording")) {
+        requestWakeLock();
+        lastFrameAtRef.current = performance.now();
+        scheduleFrame();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [interrupt, requestWakeLock, scheduleFrame]);
+
+  // Stop works in every phase: it invalidates any startup still in flight, clears the flash at once, stops the
+  // camera and releases the wake lock.
   const cancel = () => {
-    stopCamera();
+    attemptRef.current++;
     recordingRef.current = null;
-    setFlash(null);
+    onlyEyeRef.current = null;
+    setFlashNow(null);
+    stopCamera();
+    window.speechSynthesis?.cancel();
+    setWaitingForCamera(false);
+    setNotice(null);
+    phaseRef.current = "intro";
     setPhase("intro");
   };
 
+  // Saving doesn't wait for the optional photo match. Each result has one submission id, so sending it again after
+  // a dropped connection returns the same saved scan instead of a second copy.
   const save = async () => {
-    if (!result) return;
+    if (!result || saved) return;
     setSaving(true);
     setSaveError(null);
-    try {
+    const matched = photo.status === "done";
+    const body = { source: "camera", metrics: { ...result.metrics, ...(matched ? photoMetrics(photo) : {}) }, submissionId: submissionRef.current };
+    const keep = () => {
+      if (!queueScan(body)) return false;
+      setQueued(true);
+      setSaving(false);
+      setSaveError("Iris's database is offline right now, so this scan is kept on this phone. It will be added to your dashboard automatically next time you open it.");
+      return true;
+    };
+    const send = async () => {
       const token = await getToken();
-      const res = await fetch("/api/scans", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-        body: JSON.stringify({ source: "camera", metrics: { ...result.metrics, ...photoMetrics(photo) } }),
-      });
-      const json = (await res.json().catch(() => ({}))) as Partial<Scan> & { error?: string };
-      if (!res.ok) throw new Error(json.error || "The scan couldn't be saved.");
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), SAVE_TIMEOUT_MS);
+      try {
+        return await fetch("/api/scans", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
+    try {
+      let res: Response;
+      try {
+        res = await send();
+      } catch {
+        // No reply (signal dropped or timed out). The server may have saved it; the same id makes trying again safe.
+        try {
+          res = await send();
+        } catch {
+          if (keep()) return;
+          throw new Error("No connection. Check your internet and tap Save again; it won't be saved twice.");
+        }
+      }
+      const json = (await res.json().catch(() => ({}))) as Partial<Scan> & { error?: string; code?: string };
+      if (res.status === 503 && json.code === "db_unreachable" && keep()) return;
+      if (!res.ok || !json.id) throw new Error(json.error || "The scan couldn't be saved.");
+      if (photo.status === "loading") {
+        setSaved({ id: json.id, match: "pending" });
+        setSaving(false);
+        return;
+      }
       router.push("/dashboard");
     } catch (e) {
       setSaveError(e instanceof Error ? e.message : "The scan couldn't be saved.");
       setSaving(false);
     }
   };
+
+  // The photo match finished after the scan was saved: add it to that same scan.
+  useEffect(() => {
+    if (!saved || saved.match !== "pending" || !result || photo.status !== "done") return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const token = await getToken();
+        const res = await fetch(`/api/scans/${saved.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: JSON.stringify({ metrics: { ...result.metrics, ...photoMetrics(photo) } }),
+        });
+        if (!cancelled) setSaved({ ...saved, match: res.ok ? "added" : "failed" });
+      } catch {
+        if (!cancelled) setSaved({ ...saved, match: "failed" });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [getToken, photo, result, saved]);
 
   const cameraOn = phase === "align" || phase === "countdown" || phase === "recording";
   const other = OTHER_EYE[eye];
@@ -591,11 +1013,22 @@ export function CameraScan() {
   return (
     <div className="min-h-[100dvh] bg-background">
       {phase === "intro" || phase === "loading" ? (
-        <Intro consent={consent} onConsent={setConsent} onStart={openCamera} loading={phase === "loading"} waitingForCamera={waitingForCamera} error={error} />
+        <Intro
+          consent={consent}
+          onConsent={setConsent}
+          onStart={() => void openCamera()}
+          onCancel={cancel}
+          loading={phase === "loading"}
+          startup={startup}
+          waitingForCamera={waitingForCamera}
+          error={error}
+          notice={notice}
+          support={support}
+        />
       ) : null}
 
       {phase === "results" && result ? (
-        <Results result={result} photo={photo} saving={saving || photo.status === "loading"} saveError={saveError} onSave={save} onRetake={openCamera} />
+        <Results result={result} photo={photo} saving={saving} saved={saved && saved.match === "pending" && photo.status === "error" ? { ...saved, match: "none" } : saved} saveError={saveError} queued={queued} onSave={save} onRetake={() => void openCamera()} onRetakeEye={(e) => void openCamera(e)} />
       ) : null}
 
       {cameraOn && (
@@ -609,16 +1042,17 @@ export function CameraScan() {
           <div className="pointer-events-none absolute inset-x-0 top-0 h-36 bg-gradient-to-b from-black/70 to-transparent" />
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-80 bg-gradient-to-t from-black/90 to-transparent" />
 
-          <header className="absolute inset-x-0 top-0 flex items-center justify-between gap-3 p-4 pt-[max(1rem,env(safe-area-inset-top))]">
-            <button type="button" onClick={cancel} aria-label="Stop the scan" className="flex size-10 items-center justify-center rounded-full bg-white/15 backdrop-blur">
-              <X className="size-5" />
+          {/* Above the flash layer (z-50), inside the flash's dark top band, so Stop can always be tapped. */}
+          <header className="absolute inset-x-0 top-0 z-[70] flex items-center justify-between gap-3 p-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
+            <button type="button" onClick={cancel} aria-label="Stop the scan" className="flex size-12 items-center justify-center rounded-full bg-white/15 backdrop-blur">
+              <X className="size-6" />
             </button>
             <EyeSteps eye={eye} />
             <button
               type="button"
               onClick={() => setVoice((v) => !v)}
               aria-label={voice ? "Turn voice guidance off" : "Turn voice guidance on"}
-              className="flex size-10 items-center justify-center rounded-full bg-white/15 backdrop-blur"
+              className="flex size-12 items-center justify-center rounded-full bg-white/15 backdrop-blur"
             >
               {voice ? <Volume2 className="size-5" /> : <VolumeX className="size-5" />}
             </button>
@@ -646,6 +1080,11 @@ export function CameraScan() {
               }
               icon={<Hand className="size-5" />}
             >
+              {notice && (
+                <p role="status" className="mb-3 rounded-xl bg-amber-300/15 px-3 py-2 text-sm text-amber-100 ring-1 ring-amber-200/30">
+                  {notice}
+                </p>
+              )}
               <div>
                 <div className="flex justify-between text-[11px] text-white/60">
                   <span>{align.distance === "close" ? "Too close, move back a little" : "Closer"}</span>
@@ -663,7 +1102,7 @@ export function CameraScan() {
                 <Chip ok={align.covered} label={`${cap(other)} eye covered`} />
                 <Chip ok={align.steady} label="Steady" />
               </div>
-              <div className="mt-3 flex items-center justify-between rounded-xl bg-white/5 px-3 py-2 text-xs tabular-nums ring-1 ring-white/10">
+              <div className="mt-3 flex items-center justify-between rounded-xl bg-white/5 px-3 py-2 text-xs tabular-nums ring-1 ring-white/10 [@media(max-height:700px)]:hidden">
                 <span className="text-white/60">Pupil</span>
                 <span className="font-semibold">{align.pupilMm === null ? "–" : `${align.pupilMm.toFixed(2)} mm`}</span>
                 <span className="text-white/60">Tracking</span>
@@ -683,8 +1122,16 @@ export function CameraScan() {
             </BottomSheet>
           )}
 
+          {sideways && (
+            <div role="alert" className="absolute inset-0 z-[65] flex flex-col items-center justify-center gap-3 bg-black/90 p-8 text-center">
+              <RotateCcw className="size-8" aria-hidden />
+              <p className="max-w-xs text-sm">Turn your phone upright to scan. The ring and the flash are set up for a phone held upright.</p>
+            </div>
+          )}
+
           {(phase === "countdown" || phase === "recording") && (
             <div
+              ref={flashElRef}
               className="fixed inset-0 z-50 flex flex-col items-center"
               style={{ background: flash ? `linear-gradient(#000 ${FLASH_DARK_TOP * 100}%, ${STIM_BG[flash]} ${FLASH_DARK_TOP * 100}%)` : "#000" }}
             >
@@ -830,14 +1277,14 @@ function Chip({ ok, label }: { ok: boolean; label: string }) {
 
 function BottomSheet({ eyebrow, title, body, icon, children }: { eyebrow: string; title: string; body: string; icon?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <div className="absolute inset-x-3 bottom-3 rounded-3xl border border-white/10 bg-black/60 p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] backdrop-blur-xl">
+    <div className="absolute inset-x-3 bottom-3 max-h-[62dvh] overflow-y-auto rounded-3xl border border-white/10 bg-black/60 p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] backdrop-blur-xl [@media(max-height:700px)]:p-3">
       <p className="text-[11px] font-medium uppercase tracking-widest text-white/60">{eyebrow}</p>
       <h2 className="mt-1 flex items-center gap-2 text-xl font-semibold">
         {icon}
         {title}
       </h2>
-      <p className="mt-1 text-sm text-white/70">{body}</p>
-      <div className="mt-4">{children}</div>
+      <p className="mt-1 text-sm text-white/70 [@media(max-height:700px)]:hidden">{body}</p>
+      <div className="mt-4 [@media(max-height:700px)]:mt-2">{children}</div>
     </div>
   );
 }
@@ -846,16 +1293,24 @@ function Intro({
   consent,
   onConsent,
   onStart,
+  onCancel,
   loading,
+  startup,
   waitingForCamera,
   error,
+  notice,
+  support,
 }: {
+  support: CameraSupport;
   consent: boolean;
   onConsent: (v: boolean) => void;
   onStart: () => void;
+  onCancel: () => void;
   loading: boolean;
+  startup: Startup;
   waitingForCamera: boolean;
   error: string | null;
+  notice: string | null;
 }) {
   return (
     <main className="mx-auto max-w-xl px-5 pb-16 pt-6">
@@ -897,6 +1352,14 @@ function Intro({
         </ul>
       </div>
 
+      <div role="note" className="mt-6 flex gap-3 rounded-2xl border-2 border-foreground p-4 text-sm">
+        <AlertTriangle aria-hidden className="mt-0.5 size-5 shrink-0" />
+        <p>
+          <strong>Flashing light.</strong> Don&apos;t use this test if flashing lights have ever caused you a seizure, migraine or fainting, or if your eye
+          is painful or injured.
+        </p>
+      </div>
+
       <label className="mt-6 flex items-start gap-3 text-sm">
         <input type="checkbox" checked={consent} onChange={(e) => onConsent(e.target.checked)} className="mt-0.5 size-4 accent-foreground" />
         <span className="text-muted-foreground">
@@ -905,27 +1368,57 @@ function Intro({
         </span>
       </label>
 
-      {error && (
+      {(error || notice) && (
         <p role="alert" className="mt-4 rounded-2xl border border-foreground/40 px-4 py-3 text-sm">
-          {error}
+          {error ?? notice}
         </p>
       )}
 
-      <button
-        type="button"
-        disabled={!consent || loading}
-        onClick={onStart}
-        className="mt-6 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-foreground text-sm font-semibold text-background transition-opacity hover:opacity-90 disabled:opacity-40"
-      >
-        {loading ? <Loader2 className="size-4 animate-spin" /> : <Camera className="size-4" />}
-        {loading ? (waitingForCamera ? "Waiting for the camera…" : "Loading the eye tracker…") : "Open camera"}
-      </button>
-      {loading && waitingForCamera && (
-        <p role="status" className="mt-3 text-center text-sm text-muted-foreground">
-          Your browser is asking to use the camera. Choose Allow to carry on.
-        </p>
+      {!support.ok && <SupportNotice support={support} />}
+
+      {loading ? (
+        <div className="mt-6 rounded-2xl border p-4" role="status" aria-live="polite">
+          <ul className="space-y-2 text-sm">
+            <StartupStep status={startup.camera} label={waitingForCamera && startup.camera === "waiting" ? "Waiting for you to allow the camera" : "Camera permission"} />
+            <StartupStep status={startup.model} label="Downloading the eye tracker" />
+            <StartupStep status={startup.frame} label="First picture from the camera" />
+          </ul>
+          {waitingForCamera && startup.camera === "waiting" && (
+            <p className="mt-3 text-sm text-muted-foreground">Your browser is asking to use the camera. Choose Allow to carry on.</p>
+          )}
+          <button type="button" onClick={onCancel} className="mt-4 inline-flex h-12 w-full items-center justify-center rounded-2xl border text-sm font-medium hover:bg-accent">
+            Cancel
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          disabled={!consent || (!support.ok && support.reason !== "in_app")}
+          onClick={onStart}
+          className="mt-6 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-foreground text-sm font-semibold text-background transition-opacity hover:opacity-90 disabled:opacity-40"
+        >
+          <Camera className="size-4" /> {error ? "Try again" : !support.ok ? "Try anyway" : "Open camera"}
+        </button>
       )}
     </main>
+  );
+}
+
+function StartupStep({ status, label }: { status: StepStatus; label: string }) {
+  return (
+    <li className="flex items-center gap-2">
+      {status === "ok" ? (
+        <CheckCircle2 aria-hidden className="size-4 text-emerald-600 dark:text-emerald-400" />
+      ) : status === "error" ? (
+        <X aria-hidden className="size-4 text-red-600 dark:text-red-400" />
+      ) : (
+        <Loader2 aria-hidden className="size-4 animate-spin text-muted-foreground" />
+      )}
+      <span>
+        {label}
+        <span className="sr-only">{status === "ok" ? ": done" : status === "error" ? ": failed" : ": in progress"}</span>
+      </span>
+    </li>
   );
 }
 
@@ -933,18 +1426,32 @@ function Results({
   result,
   photo,
   saving,
+  saved,
   saveError,
+  queued,
   onSave,
   onRetake,
+  onRetakeEye,
 }: {
   result: CameraScanResult;
   photo: PhotoState;
   saving: boolean;
+  saved: { id: string; match: "pending" | "added" | "failed" | "none" } | null;
   saveError: string | null;
+  queued: boolean;
   onSave: () => void;
   onRetake: () => void;
+  onRetakeEye: (eye: PersonEye) => void;
 }) {
   const metrics = { ...result.metrics, ...photoMetrics(photo) };
+  // Checks that compare the two eyes need both. An eye that wasn't measured well can be redone on its own.
+  // A cloudy lens is a finding, not a bad recording, so it isn't offered for a redo.
+  const missing = EYE_ORDER.filter((e) => {
+    const r = result.eyes[e];
+    if (!r) return true;
+    const cloudy = r.haze != null && r.haze >= HAZE.borderline;
+    return r.haze == null || (!r.usable && !cloudy);
+  });
   const statuses = rateScan(metrics);
   const scanLike = { ...statuses } as Pick<Scan, "diabetes_status" | "glaucoma_status" | "cataract_status">;
   const summary = overallSummary(CHECK_VIEWS.map((c) => c.statusOf(scanLike as Scan)));
@@ -960,6 +1467,22 @@ function Results({
         <h2 className="font-semibold">{summary.title}</h2>
         <p className="mt-1 text-sm text-muted-foreground">{summary.body}</p>
       </section>
+
+      {missing.length > 0 && missing.length < 2 && (
+        <section className="mt-3 rounded-2xl border p-4">
+          <h2 className="font-semibold">Your {missing[0]} eye wasn&apos;t measured clearly</h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            The checks that compare both eyes stay unclear until it is. You can redo just that eye; your {OTHER_EYE[missing[0]]} eye&apos;s results are kept.
+          </p>
+          <button
+            type="button"
+            onClick={() => onRetakeEye(missing[0])}
+            className="mt-3 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl border text-sm font-medium hover:bg-accent"
+          >
+            <RotateCcw className="size-4" /> Redo my {missing[0]} eye
+          </button>
+        </section>
+      )}
 
       <div className="mt-6 grid gap-3 md:grid-cols-3">
         {CHECK_VIEWS.map((c) => {
@@ -1012,15 +1535,37 @@ function Results({
           {saveError}
         </p>
       )}
+      {saved && (
+        <div role="status" className="mt-4 rounded-2xl border px-4 py-3 text-sm">
+          <p className="font-medium">Saved to your dashboard.</p>
+          <p className="mt-1 text-muted-foreground">
+            {saved.match === "pending"
+              ? "The photo match is still running. It will be added to this scan when it finishes."
+              : saved.match === "added"
+                ? "The photo match has been added to this scan."
+                : saved.match === "failed"
+                  ? "The photo match couldn't be added to the saved scan. It's still shown here."
+                  : "The photo match didn't finish, so it isn't part of this scan."}
+          </p>
+          <Link href="/dashboard" className="mt-3 inline-flex h-12 w-full items-center justify-center rounded-2xl bg-foreground text-sm font-semibold text-background">
+            Go to my dashboard
+          </Link>
+        </div>
+      )}
 
-      <div className="mt-6 flex flex-col gap-2 sm:flex-row">
+      <p className="mt-6 text-xs text-muted-foreground">
+        Saving keeps these eye measurements, which are health information, in your account. Only you can see them, and you can delete them at any
+        time. No images are saved.
+      </p>
+
+      <div className="mt-3 flex flex-col gap-2 sm:flex-row">
         <button
           type="button"
           onClick={onSave}
-          disabled={saving}
+          disabled={saving || queued || !!saved}
           className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-foreground sm:flex-1 text-sm font-semibold text-background transition-opacity hover:opacity-90 disabled:opacity-60"
         >
-          {saving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />} Save to my dashboard
+          {saving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />} {saved ? "Saved" : queued ? "Kept on this phone" : photo.status === "loading" ? "Save now (photo match still running)" : "Save to my dashboard"}
         </button>
         <button type="button" onClick={onRetake} className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl border sm:flex-1 text-sm font-medium hover:bg-accent">
           <RotateCcw className="size-4" /> Scan again

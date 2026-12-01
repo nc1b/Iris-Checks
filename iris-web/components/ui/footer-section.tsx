@@ -25,14 +25,14 @@ const quickLinks = [
   { label: "FAQ", section: "faq" },
 ]
 
-const STORAGE_KEYS = [THEME_KEY, "iris-chat-messages", "iris-chat-position"]
+const STORAGE_KEYS = [THEME_KEY, "iris-chat-messages", "iris-chat-position", "iris-cookie-notice"]
 
 function Footerdemo() {
   const isDarkMode = useIsDark()
   const [question, setQuestion] = React.useState("")
 
   const clearSavedData = () => {
-    if (!window.confirm("Clear everything Iris saved in this browser (theme choice, chat history and chat position)?")) return
+    if (!window.confirm("Clear everything Iris saved in this browser (theme choice, chat history, chat position and the cookie notice)?")) return
     for (const key of STORAGE_KEYS) {
       try {
         localStorage.removeItem(key)
@@ -160,7 +160,7 @@ function Footerdemo() {
         <div className="mt-12 flex flex-col items-center justify-between gap-4 border-t pt-8 text-center md:flex-row">
           <div className="flex items-center gap-3 text-sm text-muted-foreground">
             <Logo className="h-6 w-14" />
-            <p>© 2026 Iris. All rights reserved.</p>
+            <p>© 2026 Iris, a non-commercial student research project in Florida, USA. Free to use; nothing is sold.</p>
             <span className="rounded-full border px-2 py-0.5 font-mono text-[11px]">{SITE_VERSION}</span>
           </div>
           <nav className="flex flex-wrap justify-center gap-x-5 gap-y-2 text-sm">
@@ -169,6 +169,12 @@ function Footerdemo() {
             </Link>
             <Link href="/terms" className="transition-colors hover:text-muted-foreground">
               Terms of Service
+            </Link>
+            <Link href="/cookies" className="transition-colors hover:text-muted-foreground">
+              Cookie Policy
+            </Link>
+            <Link href="/accessibility" className="transition-colors hover:text-muted-foreground">
+              Accessibility
             </Link>
             <button onClick={clearSavedData} className="inline-flex items-center gap-1.5 transition-colors hover:text-muted-foreground">
               <Trash2 className="h-3.5 w-3.5" /> Clear saved data

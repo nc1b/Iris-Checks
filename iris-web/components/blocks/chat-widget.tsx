@@ -6,16 +6,11 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, ty
 import { cn } from '@/lib/utils'
 
 import { OPEN_CHAT_EVENT } from '@/lib/chat-events'
+import { BUTTON, MARGIN, POS_KEY, clamp, fromAnchor, load, loadAnchor, save, toAnchor, vTop, vh, vw, type Pos } from '@/lib/chat-anchor'
 
 type Message = { role: 'user' | 'assistant'; content: string; error?: boolean }
-type Pos = { x: number; y: number }
-
 const MESSAGES_KEY = 'iris-chat-messages'
-const POS_KEY = 'iris-chat-position'
 const MAX_SAVED = 40
-const BUTTON = 56
-const MARGIN = 12
-
 const suggestions = ['What are the three checks?', 'How will one scan work?', 'Can it tell if I have diabetic retinopathy?', 'Is my data private?']
 
 const greeting: Message = {
@@ -24,59 +19,6 @@ const greeting: Message = {
         "Hi! I'm the Iris assistant. Ask me about the three planned checks (diabetic retinopathy, glaucoma and cataracts), how the scan will work, or the research behind it.",
 }
 
-type Anchor = { right: boolean; bottom: boolean; dx: number; dy: number }
-
-function load<T>(key: string, fallback: T): T {
-    try {
-        const raw = localStorage.getItem(key)
-        return raw ? (JSON.parse(raw) as T) : fallback
-    } catch {
-        return fallback
-    }
-}
-
-function save(key: string, value: unknown) {
-    try {
-        localStorage.setItem(key, JSON.stringify(value))
-    } catch {
-    }
-}
-
-const vw = () => document.documentElement.clientWidth || window.innerWidth
-const vh = () => document.documentElement.clientHeight || window.innerHeight
-
-function clamp(p: Pos): Pos {
-    return {
-        x: Math.min(Math.max(MARGIN, p.x), vw() - BUTTON - MARGIN),
-        y: Math.min(Math.max(MARGIN, p.y), vh() - BUTTON - MARGIN),
-    }
-}
-
-const DEFAULT_ANCHOR: Anchor = { right: true, bottom: true, dx: 20, dy: 20 }
-
-function toAnchor(p: Pos): Anchor {
-    const right = p.x + BUTTON / 2 > vw() / 2
-    const bottom = p.y + BUTTON / 2 > vh() / 2
-    return {
-        right,
-        bottom,
-        dx: right ? vw() - p.x - BUTTON : p.x,
-        dy: bottom ? vh() - p.y - BUTTON : p.y,
-    }
-}
-
-function fromAnchor(a: Anchor): Pos {
-    return clamp({
-        x: a.right ? vw() - BUTTON - a.dx : a.dx,
-        y: a.bottom ? vh() - BUTTON - a.dy : a.dy,
-    })
-}
-
-function loadAnchor(): Anchor {
-    const saved = load<Partial<Anchor> | null>(POS_KEY, null)
-    if (!saved || typeof saved.right !== 'boolean' || !Number.isFinite(saved.dx) || !Number.isFinite(saved.dy)) return DEFAULT_ANCHOR
-    return saved as Anchor
-}
 
 function inline(text: string): ReactNode[] {
     return text.split(/(\*\*[^*]+\*\*|\*[^*\s][^*]*\*|(?<![\w/])\/(?:privacy|terms|research)\b)/g).map((part, i) => {
@@ -126,8 +68,8 @@ function Markdown({ text }: { text: string }) {
     return <div className="space-y-2">{blocks}</div>
 }
 
-export default function ChatWidget() {
-    const [open, setOpen] = useState(false)
+export default function ChatWidget({ initialOpen = false, initialQuestion }: { initialOpen?: boolean; initialQuestion?: string }) {
+    const [open, setOpen] = useState(initialOpen)
     const [messages, setMessages] = useState<Message[]>(() => {
         const saved = load<Message[]>(MESSAGES_KEY, [])
         return Array.isArray(saved) && saved.length ? saved.filter((m) => m && typeof m.content === 'string') : [greeting]
@@ -136,7 +78,7 @@ export default function ChatWidget() {
     const anchor = useRef(initialAnchor)
     const [pos, setPos] = useState<Pos>(() => fromAnchor(initialAnchor))
     const posRef = useRef(pos)
-    const [viewport, setViewport] = useState(() => ({ w: vw(), h: vh() }))
+    const [viewport, setViewport] = useState(() => ({ w: vw(), h: vh(), top: vTop() }))
     const [dragging, setDragging] = useState(false)
     const [input, setInput] = useState('')
     const [loading, setLoading] = useState(false)
@@ -156,13 +98,21 @@ export default function ChatWidget() {
         posRef.current = pos
     }, [pos])
 
+    // Sized from the visual viewport, which shrinks when the phone keyboard opens, so Send and Close stay reachable.
     useEffect(() => {
         const onResize = () => {
-            setViewport({ w: vw(), h: vh() })
+            setViewport({ w: vw(), h: vh(), top: vTop() })
             setPos(fromAnchor(anchor.current))
         }
+        const vv = window.visualViewport
         window.addEventListener('resize', onResize)
-        return () => window.removeEventListener('resize', onResize)
+        vv?.addEventListener('resize', onResize)
+        vv?.addEventListener('scroll', onResize)
+        return () => {
+            window.removeEventListener('resize', onResize)
+            vv?.removeEventListener('resize', onResize)
+            vv?.removeEventListener('scroll', onResize)
+        }
     }, [])
 
     useEffect(() => {
@@ -217,6 +167,14 @@ export default function ChatWidget() {
         setMessages([...next, reply])
         setLoading(false)
     }, [])
+
+    const asked = useRef(false)
+    useEffect(() => {
+        if (initialQuestion && !asked.current) {
+            asked.current = true
+            send(initialQuestion)
+        }
+    }, [initialQuestion, send])
 
     useEffect(() => {
         const onOpen = (e: Event) => {
@@ -286,7 +244,7 @@ export default function ChatWidget() {
                 role="dialog"
                 aria-label="Ask about Iris"
                 inert={!open}
-                style={{ left: panelLeft, top: panelTop, width: panelW, height: panelH, transformOrigin: origin }}
+                style={{ left: panelLeft, top: panelTop + viewport.top, width: panelW, height: panelH, transformOrigin: origin }}
                 className={cn(
                     'fixed z-40 flex flex-col overflow-hidden rounded-[1.75rem] border bg-background/95 shadow-2xl shadow-black/20 ring-1 ring-black/5 backdrop-blur-xl dark:shadow-black/60 dark:ring-white/5',
                     !dragging && 'transition-[opacity,transform] duration-300 ease-out motion-reduce:transition-none',
@@ -447,7 +405,7 @@ export default function ChatWidget() {
                         setOpen((o) => !o)
                     }
                 }}
-                style={{ left: pos.x, top: pos.y, width: BUTTON, height: BUTTON }}
+                style={{ left: pos.x, top: pos.y + viewport.top, width: BUTTON, height: BUTTON }}
                 aria-label={open ? 'Close chat' : 'Ask about Iris (drag to move)'}
                 aria-expanded={open}
                 title="Ask about Iris · drag to move"

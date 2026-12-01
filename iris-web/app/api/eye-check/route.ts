@@ -2,8 +2,13 @@ import { CLINICAL_REVIEW, EMPTY_SYMPTOMS, symptomContext, triage, type Symptoms 
 import { analysePhoto, combineAnalyses, stripUnsupported } from "@/lib/server/eye-photo-ai";
 import { rateLimiter } from "@/lib/server/rate-limit";
 import { getSessionUserId } from "@/lib/server/session";
+import { readPhotoForm } from "@/lib/server/photo-form";
 
-export const maxDuration = 300;
+// One deadline for the whole review: the panel gets most of it, a fallback model only runs if enough is left,
+// and the person is never left waiting minutes. The client gives up a little later (REVIEW_DEADLINE_MS).
+export const maxDuration = 70;
+const DEADLINE_MS = 60_000;
+const MIN_FALLBACK_MS = 12_000;
 
 const list = (value: string) =>
   value
@@ -14,11 +19,9 @@ const list = (value: string) =>
 const PANEL = list(process.env.IRIS_EYE_MODELS ?? "anthropic/claude-opus-5.5");
 const FALLBACK = list(process.env.IRIS_EYE_FALLBACK_MODELS ?? "anthropic/claude-sonnet-5.5,anthropic/claude-haiku-5.5");
 
-const MAX_DATA_URL = 3_600_000;
-const PANEL_TIMEOUT_MS = 170_000;
-const FALLBACK_TIMEOUT_MS = 60_000;
+const PANEL_TIMEOUT_MS = 45_000;
+const FALLBACK_TIMEOUT_MS = 25_000;
 const rateLimited = rateLimiter(10, 60 * 60_000);
-const DATA_URL = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 
 function cleanSymptoms(raw: unknown): Symptoms {
   const s = { ...EMPTY_SYMPTOMS, ...(typeof raw === "object" && raw ? raw : {}) } as Record<string, unknown>;
@@ -42,25 +45,27 @@ export async function POST(request: Request) {
   if (!userId) return Response.json({ error: "Please sign in." }, { status: 401 });
   if (rateLimited(userId)) return Response.json({ error: "You've run a lot of photo checks this hour. Please try again later." }, { status: 429 });
 
-  const body = (await request.json().catch(() => ({}))) as { image?: unknown; enhanced?: unknown; symptoms?: unknown };
-  const image = typeof body.image === "string" ? body.image : "";
-  if (!DATA_URL.test(image)) {
-    return Response.json({ error: "Send one JPEG, PNG or WebP photo." }, { status: 400 });
-  }
-  if (image.length > MAX_DATA_URL) return Response.json({ error: "That photo is too large. Please retake it." }, { status: 413 });
-  const enhanced = typeof body.enhanced === "string" && DATA_URL.test(body.enhanced) && body.enhanced.length <= MAX_DATA_URL ? body.enhanced : undefined;
+  const upload = await readPhotoForm(request);
+  if (upload instanceof Response) return upload;
+  const { image, enhanced } = upload;
+  const body = { symptoms: upload.symptoms };
 
   const symptoms = cleanSymptoms(body.symptoms);
   const advice = triage(symptoms);
 
   const context = symptomContext(symptoms);
   const started = Date.now();
-  const panel = await Promise.all(PANEL.map((model) => analysePhoto(model, image, { context, enhancedDataUrl: enhanced, reasoning: "high", timeoutMs: PANEL_TIMEOUT_MS }).then((call) => ({ model, call }))));
+  const left = () => DEADLINE_MS - (Date.now() - started);
+  const panel = await Promise.all(
+    PANEL.map((model) =>
+      analysePhoto(model, image, { context, enhancedDataUrl: enhanced, reasoning: "high", timeoutMs: Math.min(PANEL_TIMEOUT_MS, left()) }).then((call) => ({ model, call })),
+    ),
+  );
   let answered = panel.filter((p) => p.call.analysis);
   const errors = panel.filter((p) => !p.call.analysis).map((p) => `${p.model}: ${p.call.error ?? "unreadable reply"}`);
   for (const model of FALLBACK) {
-    if (answered.length) break;
-    const call = await analysePhoto(model, image, { context, enhancedDataUrl: enhanced, reasoning: "low", timeoutMs: FALLBACK_TIMEOUT_MS });
+    if (answered.length || left() < MIN_FALLBACK_MS) break;
+    const call = await analysePhoto(model, image, { context, enhancedDataUrl: enhanced, reasoning: "low", timeoutMs: Math.min(FALLBACK_TIMEOUT_MS, left()) });
     if (call.analysis) answered = [{ model, call }];
     else errors.push(`${model}: ${call.error ?? "unreadable reply"}`);
   }

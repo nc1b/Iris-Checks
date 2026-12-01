@@ -14,7 +14,8 @@ export const GoogleIcon = () => (
 );
 
 export interface Testimonial {
-  avatarSrc: string;
+  avatarSrc?: string;
+  initials?: string;
   name: string;
   handle: string;
   text: string;
@@ -44,7 +45,13 @@ export const GlassInputWrapper = ({ children, invalid }: { children: React.React
 
 export const TestimonialCard = ({ testimonial, delay }: { testimonial: Testimonial; delay: string }) => (
   <div className={`animate-testimonial ${delay} flex w-64 items-start gap-3 rounded-3xl border border-white/15 bg-black/40 p-5 text-white backdrop-blur-xl`}>
-    <img src={testimonial.avatarSrc} className="h-10 w-10 rounded-2xl object-cover" alt={testimonial.name} />
+    {testimonial.avatarSrc ? (
+      <img src={testimonial.avatarSrc} className="h-10 w-10 rounded-2xl object-cover grayscale" alt="" />
+    ) : (
+      <span aria-hidden className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-white/15 text-xs font-semibold">
+        {testimonial.initials}
+      </span>
+    )}
     <div className="text-sm leading-snug">
       <p className="flex items-center gap-1 font-medium">{testimonial.name}</p>
       <p className="text-white/60">{testimonial.handle}</p>
@@ -87,7 +94,7 @@ export function PasswordInput({
           type="button"
           onClick={() => setShowPassword(!showPassword)}
           aria-label={showPassword ? "Hide password" : "Show password"}
-          className="absolute inset-y-0 right-3 flex items-center"
+          className="absolute inset-y-0 right-1 flex w-11 items-center justify-center"
         >
           {showPassword ? (
             <EyeOff className="h-5 w-5 text-muted-foreground transition-colors hover:text-foreground" />
@@ -129,7 +136,9 @@ export function AuthShell({
             <div aria-hidden className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-transparent" />
           </div>
           {testimonials.length > 0 && (
-            <div className="absolute bottom-8 left-1/2 flex w-full -translate-x-1/2 justify-center gap-4 px-8">
+            <figure className="absolute bottom-8 left-1/2 flex w-full -translate-x-1/2 flex-wrap justify-center gap-4 px-8">
+              {/* Famous quotes, credited to their authors. Not reviews or endorsements of Iris. */}
+              <figcaption className="w-full text-center text-xs font-medium uppercase tracking-widest text-white/70">Quotes that inspire us</figcaption>
               <TestimonialCard testimonial={testimonials[0]} delay="animate-delay-1000" />
               {testimonials[1] && (
                 <div className="hidden xl:flex">
@@ -141,7 +150,7 @@ export function AuthShell({
                   <TestimonialCard testimonial={testimonials[2]} delay="animate-delay-1400" />
                 </div>
               )}
-            </div>
+            </figure>
           )}
         </section>
       )}

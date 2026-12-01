@@ -5,7 +5,12 @@ import { SiteNav } from '@/components/blocks/site-nav'
 import { CHECKS } from '@/lib/checks'
 import { ArrowDown, ArrowRight, ScanEye } from 'lucide-react'
 import Link from 'next/link'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useIsDark } from '@/lib/theme'
+
+const UNSPLASH_WIDTHS = [640, 960, 1280, 1920, 2400]
+const srcSet = (src: string) => UNSPLASH_WIDTHS.map((w) => `${src.replace(/w=\d+/, `w=${w}`)} ${w}w`).join(', ')
+const HERO_SIZES = '(min-width: 1024px) 60vw, 100vw'
 
 const heroImages = {
     light: {
@@ -16,6 +21,32 @@ const heroImages = {
         src: 'https://images.unsplash.com/photo-1576176243977-7c62b6472a31?w=2400&q=80&auto=format&fit=crop',
         alt: 'A person in a dark room holding a phone up close to their face',
     },
+}
+
+// One hero photo, sized to the screen. The browser picks it by the system theme before the page runs; if someone
+// chose the other theme on the site, that photo is swapped in after load. Previously both full 2400 px photos
+// were in the page.
+function HeroImage() {
+    const dark = useIsDark()
+    const [systemDark, setSystemDark] = useState<boolean | null>(null)
+    useEffect(() => {
+        const mq = window.matchMedia('(prefers-color-scheme: dark)')
+        const update = () => setSystemDark(mq.matches)
+        update()
+        mq.addEventListener('change', update)
+        return () => mq.removeEventListener('change', update)
+    }, [])
+    const common = { className: 'h-full w-full object-cover object-right grayscale', sizes: HERO_SIZES, fetchPriority: 'high' as const, decoding: 'async' as const }
+    if (systemDark !== null && systemDark !== dark) {
+        const img = dark ? heroImages.dark : heroImages.light
+        return <img {...common} src={img.src} srcSet={srcSet(img.src)} alt={img.alt} width={2400} height={dark ? 3000 : 1600} />
+    }
+    return (
+        <picture>
+            <source media="(prefers-color-scheme: dark)" srcSet={srcSet(heroImages.dark.src)} sizes={HERO_SIZES} />
+            <img {...common} src={heroImages.light.src} srcSet={srcSet(heroImages.light.src)} alt={dark ? heroImages.dark.alt : heroImages.light.alt} width={2400} height={1600} />
+        </picture>
+    )
 }
 
 export function HeroSection({ children }: { children?: React.ReactNode }) {
@@ -82,7 +113,7 @@ export function HeroSection({ children }: { children?: React.ReactNode }) {
                                             <div className="md:pr-1.5 lg:pr-0">
                                                 <Button
                                                     asChild
-                                                    aria-label="Try the Iris prototype">
+                                                    aria-label="Try it: the Iris prototype">
                                                     <Link href="/scan">
                                                         <span className="hidden md:block">Try it</span>
                                                         <ArrowRight
@@ -117,20 +148,7 @@ export function HeroSection({ children }: { children?: React.ReactNode }) {
                                 <div
                                     ref={imageRef}
                                     className="h-full w-full will-change-transform">
-                                    <img
-                                        className="hidden h-full w-full object-cover object-right grayscale dark:block"
-                                        src={heroImages.dark.src}
-                                        alt={heroImages.dark.alt}
-                                        width={2400}
-                                        height={3000}
-                                    />
-                                    <img
-                                        className="h-full w-full object-cover object-right grayscale dark:hidden"
-                                        src={heroImages.light.src}
-                                        alt={heroImages.light.alt}
-                                        width={2400}
-                                        height={1600}
-                                    />
+                                    <HeroImage />
                                 </div>
                             </div>
                         </div>

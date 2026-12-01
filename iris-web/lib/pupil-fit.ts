@@ -17,6 +17,9 @@ const SIDE_DIRS = (() => {
   for (const base of [0, Math.PI]) for (let a = -50; a <= 50; a += 10) out.push([Math.cos(base + (a * Math.PI) / 180), Math.sin(base + (a * Math.PI) / 180)]);
   return out;
 })();
+// Beside the iris, where the white of the eye shows (not up and down, where the lids are).
+const WHITE_DIRS = SIDE_DIRS.filter(([, s]) => Math.abs(s) <= 0.5);
+const GLARE_OVER_WHITE = 0.97;
 
 type Planes = { w: number; h: number; luma: Float32Array; red: Float32Array; white: Float32Array; raw: Float32Array; glare: Uint8Array };
 
@@ -235,12 +238,13 @@ export function irisEdges(img: ImageData, guess: Circle, sizeTolerance = 0.35) {
   return !!fitted && Math.abs(fitted.r / guess.r - 1) <= sizeTolerance;
 }
 
-export const WHITE_BOUND = { near: [1.12, 1.3], far: [2.0, 2.6], margin: 0.08 };
+export const WHITE_BOUND = { near: [1.12, 1.3], far: [2.0, 2.6], margin: 0.08, brighter: 1.25, maxSat: 0.32, alone: { brighter: 1.6, maxSat: 0.22 } };
 
-export function whiteIsBounded(img: ImageData, c: Circle): boolean | null {
+export function whiteIsBounded(img: ImageData, c: Circle): boolean {
   const { width: w, height: h, data } = img;
-  const sat = (k0: number, k1: number, side: number) => {
-    const v: number[] = [];
+  const sample = (k0: number, k1: number, side: number) => {
+    const sats: number[] = [];
+    const lumas: number[] = [];
     for (let i = 0; i < 4; i++) {
       const k = k0 + ((k1 - k0) * i) / 3;
       for (let a = -25; a <= 25; a += 5) {
@@ -250,20 +254,31 @@ export function whiteIsBounded(img: ImageData, c: Circle): boolean | null {
         const o = (y * w + x) * 4;
         const luma = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
         if (luma < 8 || luma > 250) continue;
-        v.push(1 - Math.min(data[o], data[o + 1], data[o + 2]) / luma);
+        lumas.push(luma);
+        sats.push(1 - Math.min(data[o], data[o + 1], data[o + 2]) / luma);
       }
     }
-    return v.length >= 12 ? quantile(v, 0.5) : null;
+    return sats.length >= 12 ? { sat: quantile(sats, 0.5), luma: quantile(lumas, 0.5) } : null;
   };
-  let known = false;
-  for (const side of [-1, 1]) {
-    const near = sat(WHITE_BOUND.near[0], WHITE_BOUND.near[1], side);
-    const far = sat(WHITE_BOUND.far[0], WHITE_BOUND.far[1], side);
-    if (near === null || far === null) continue;
-    known = true;
-    if (far - near >= WHITE_BOUND.margin) return true;
+  const inside: number[] = [];
+  for (let y = Math.max(0, Math.round(c.y - c.r * 0.7)); y <= Math.min(h - 1, Math.round(c.y + c.r * 0.7)); y += 2) {
+    for (let x = Math.max(0, Math.round(c.x - c.r * 0.7)); x <= Math.min(w - 1, Math.round(c.x + c.r * 0.7)); x += 2) {
+      if (Math.hypot(x - c.x, y - c.y) > c.r * 0.7) continue;
+      const o = (y * w + x) * 4;
+      const luma = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+      if (luma < 235) inside.push(luma);
+    }
   }
-  return known ? false : null;
+  if (inside.length < 12) return false;
+  const iris = quantile(inside, 0.5);
+  const B = WHITE_BOUND;
+  for (const side of [-1, 1]) {
+    const near = sample(B.near[0], B.near[1], side);
+    if (!near || near.sat > B.maxSat || near.luma < iris * B.brighter + 8) continue;
+    const far = sample(B.far[0], B.far[1], side);
+    if (far ? far.sat - near.sat >= B.margin : near.luma >= iris * B.alone.brighter && near.sat <= B.alone.maxSat) return true;
+  }
+  return false;
 }
 
 export function fitEye(img: ImageData, guess: Circle, sizeTolerance = 0.35): EyeFit {
@@ -285,7 +300,12 @@ export function fitEye(img: ImageData, guess: Circle, sizeTolerance = 0.35): Eye
 
   const tissue0 = quantile(ringSamples(P, P.luma, guess.x, guess.y, guess.r * 0.55, guess.r * 0.85, SIDE_DIRS), 0.5);
   if (!Number.isFinite(tissue0)) return empty;
-  if (tissue0 < 200) markGlare(P, Math.min(240, tissue0 + Math.max(35, 0.4 * (255 - tissue0))), { x: guess.x, y: guess.y, r: guess.r * 1.05 });
+  // Glare (the screen's reflection on the cornea) is at least as bright as the white of the eye. A cloudy lens
+  // makes the pupil grey, often brighter than a brown iris but darker than the white, so the glare cut-off never
+  // drops below the white. Otherwise a cataract's grey pupil is masked as glare and the cataract check can't see it.
+  const white0 = quantile(ringSamples(P, P.luma, guess.x, guess.y, guess.r * 1.15, guess.r * 1.3, WHITE_DIRS, 3), 0.6);
+  const glareFrom = Math.max(tissue0 + Math.max(35, 0.4 * (255 - tissue0)), Number.isFinite(white0) ? white0 * GLARE_OVER_WHITE : 0);
+  if (tissue0 < 200) markGlare(P, Math.min(240, glareFrom), { x: guess.x, y: guess.y, r: guess.r * 1.05 });
 
   const fitted = fitLimbus(P, guess);
   const iris = fitted && Math.abs(fitted.r / guess.r - 1) <= sizeTolerance ? fitted : null;
@@ -432,7 +452,12 @@ function measureHazeFit(P: Planes, iris: Circle, pupil: Circle | null): number |
   const middle = ringSamples(P, P.luma, c.x, c.y, 0, r, RAY_DIRS, 4);
   if (middle.length < 12) return null;
   const level = quantile(middle, 0.3);
-  const haze = Math.min(1, Math.max(0, level / white));
+  // Cameras never record true black: sensor noise, lens flare and the screen's own light lift every dark area.
+  // So greyness is measured from the darkest part of the iris area (a clear pupil, or the darkest iris
+  // tissue) up to the white of the eye, not from zero. A clear pupil then reads near 0 at any exposure.
+  const black = Math.min(level, quantile(ringSamples(P, P.luma, iris.x, iris.y, 0, iris.r * 0.95, RAY_DIRS, 8), 0.02));
+  const haze = white - black > 20 ? Math.min(1, Math.max(0, (level - black) / (white - black))) : null;
+  if (haze === null) return null;
   const tissue = quantile(ringSamples(P, P.luma, iris.x, iris.y, iris.r * 0.55, iris.r * 0.85, SIDE_DIRS), 0.5);
   if (!Number.isFinite(tissue) || haze <= CLEAR_PUPIL) return haze;
   const apart = Math.abs(level - tissue) >= Math.max(PUPIL_APART.levels, tissue * PUPIL_APART.fraction);

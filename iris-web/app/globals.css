@@ -219,3 +219,13 @@
     text-underline-offset: 4px;
   }
 }
+
+/* iPhone Safari zooms the page when a text field under 16px is focused, pushing Send and Close off-screen.
+   Unlayered, so it takes precedence over the text-sm utilities on phones and touch screens. */
+@media (max-width: 640px), (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  textarea,
+  select {
+    font-size: max(16px, 1em);
+  }
+}

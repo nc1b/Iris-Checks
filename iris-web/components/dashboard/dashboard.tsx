@@ -30,6 +30,7 @@ import { openChat } from "@/lib/chat-events";
 import type { Dashboard as DashboardData, Profile, Scan } from "@/lib/dashboard-types";
 import { ROADMAP } from "@/lib/roadmap";
 import { cn } from "@/lib/utils";
+import { flushPending } from "@/lib/pending-scans";
 
 const SCAN_STEPS = ["Getting close to your right eye", "Flash 1 of 2 · right eye", "Flash 2 of 2 · left eye", "Saving your three results"];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -81,15 +82,25 @@ export function Dashboard() {
     [getToken],
   );
 
+  // Scans kept on this phone while the database was offline are saved once it answers again.
+  const syncPending = useCallback(async () => {
+    const saved = await flushPending(async (body) => {
+      await api("/api/scans", { method: "POST", body: JSON.stringify(body) });
+      return true;
+    });
+    if (saved) setData(await api<DashboardData>("/api/me"));
+  }, [api]);
+
   const load = useCallback(async () => {
     try {
       const d = await api<DashboardData>("/api/me");
       setData(d);
       setError(null);
+      void syncPending().catch(() => {});
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't load your dashboard.");
     }
-  }, [api]);
+  }, [api, syncPending]);
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -103,6 +114,7 @@ export function Dashboard() {
         if (cancelled) return;
         setData(d);
         setError(null);
+        void syncPending().catch(() => {});
       },
       (e) => {
         if (!cancelled) setError(e instanceof Error ? e.message : "Couldn't load your dashboard.");
@@ -111,7 +123,7 @@ export function Dashboard() {
     return () => {
       cancelled = true;
     };
-  }, [isLoaded, isSignedIn, api, router]);
+  }, [isLoaded, isSignedIn, api, router, syncPending]);
 
   const runScan = async () => {
     if (scanStep !== null) return;
@@ -261,7 +273,7 @@ function DashboardHeader() {
   return (
     <header className="sticky top-0 z-30 border-b bg-background/80 backdrop-blur-xl">
       <div className="mx-auto flex h-16 max-w-6xl items-center gap-3 px-4 sm:px-6">
-        <Link href="/" className="flex items-center gap-2.5 rounded-xl py-1 pr-2 transition-opacity hover:opacity-80" aria-label="Iris home">
+        <Link href="/" className="flex items-center gap-2.5 rounded-xl py-1 pr-2 transition-opacity hover:opacity-80" aria-label="Iris, home">
           <Image src="/iris-logo.png" alt="" width={663} height={259} className="h-auto w-9 invert dark:invert-0" />
           <span className="text-[15px] font-semibold tracking-tight">Iris</span>
         </Link>

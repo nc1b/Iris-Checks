@@ -12,7 +12,7 @@ export default function PrivacyPage() {
   return (
     <LegalPage
       title="Privacy Policy"
-      updated="October 26, 2026"
+      updated="December 1, 2026"
       intro={
         <>
           <p>
@@ -95,6 +95,29 @@ export default function PrivacyPage() {
           ),
         },
         {
+          heading: "Health information and your consent",
+          body: (
+            <>
+              <p>
+                Your eye measurements and your answers about diabetes, glaucoma and cataracts are health information. We collect them only when you act:
+                saving a scan, answering the optional profile questions, or sending a photo for review, and each of those screens says what will be kept
+                or sent before you choose.
+              </p>
+              <ul>
+                <li>We use it only to show you your results and history, and for research if you turn that on.</li>
+                <li>We never sell it, and never use it for advertising.</li>
+                <li>You can see it in your dashboard, delete any part of it, or delete all of it at once, at any time.</li>
+                <li>You can withdraw consent for research use at any time in your profile.</li>
+              </ul>
+              <p>
+                Iris isn&apos;t a healthcare provider, so HIPAA doesn&apos;t apply, but these promises do. If you live in a state with a consumer health data
+                law, such as Washington&apos;s My Health My Data Act or Nevada&apos;s consumer health data law, you have the rights described there,
+                including to see, delete and stop the sharing of your health data. Email us to use them.
+              </p>
+            </>
+          ),
+        },
+        {
           heading: "How we use information",
           body: (
             <ul>
@@ -130,14 +153,17 @@ export default function PrivacyPage() {
           body: (
             <>
               <p>
-                We don&apos;t use advertising, analytics or tracking cookies. Clerk sets the cookies needed to keep you signed in. We also use your
-                browser&apos;s local storage for:
+                We don&apos;t use advertising, analytics or tracking cookies. Clerk sets the cookies needed to keep you signed in. Our{" "}
+                <Link href="/cookies">Cookie Policy</Link> lists everything in detail. We also use your browser&apos;s storage for:
               </p>
               <ul>
                 <li><strong>iris-theme</strong>: your light or dark mode choice</li>
                 <li><strong>iris-chat-messages</strong>: your recent chat history (up to 40 messages)</li>
                 <li><strong>iris-chat-position</strong>: where you dragged the chat button</li>
                 <li><strong>iris.research-log.v1</strong>: results from the pupil reflex test page, kept only on your device so you can export them</li>
+                <li><strong>iris-cookie-notice</strong>: that you&apos;ve seen the cookie notice</li>
+                <li><strong>iris-eye-check-draft</strong> (session storage, cleared when you close the tab): your eye photo check answers, so they survive signing in</li>
+                <li><strong>iris-pending-scans</strong>: if our database is briefly offline when you save a scan, its numbers (never images) wait here and are saved to your account the next time your dashboard opens, then removed</li>
               </ul>
               <p>
                 You can delete your theme and chat data with &quot;Clear saved data&quot; at the bottom of every page, clear the test log from the
@@ -161,6 +187,7 @@ export default function PrivacyPage() {
                 <li><strong>Supabase</strong>: hosts our database</li>
                 <li><strong>Hack Club AI</strong> and its model providers (Anthropic and NVIDIA): process chat messages, scan explanations and eye photos</li>
                 <li><strong>Unsplash</strong>: serves some photos, so your browser loads them from Unsplash&apos;s servers</li>
+                <li><strong>Google</strong>: makes the eye-tracking models. We serve our own copy; your browser only downloads them from Google if that copy can&apos;t load</li>
               </ul>
               <p>
                 We may also share information if the law requires it or to protect the safety of people or the website. We <strong>do not sell</strong>{" "}
@@ -186,7 +213,8 @@ export default function PrivacyPage() {
               The site only loads over HTTPS and can&apos;t be embedded in other websites. Sign-in uses verified email codes, checks passwords against
               known leaks, locks an account after repeated wrong passwords, and blocks bots. Our database tables can&apos;t be reached directly, every
               request is checked and rate-limited, and our keys stay on the server, never in your browser or our code. No system is perfectly
-              secure, so please don&apos;t send sensitive information you don&apos;t need to.
+              secure, so please don&apos;t send sensitive information you don&apos;t need to. If a security problem ever affects your information,
+              we&apos;ll tell you by email without undue delay and say what we&apos;re doing about it.
             </p>
           ),
         },
