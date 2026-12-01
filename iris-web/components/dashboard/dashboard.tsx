@@ -30,6 +30,7 @@ import { openChat } from "@/lib/chat-events";
 import type { Dashboard as DashboardData, Profile, Scan } from "@/lib/dashboard-types";
 import { ROADMAP } from "@/lib/roadmap";
 import { cn } from "@/lib/utils";
+import { flushPending } from "@/lib/pending-scans";
 
 const SCAN_STEPS = ["Getting close to your right eye", "Flash 1 of 2 · right eye", "Flash 2 of 2 · left eye", "Saving your three results"];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -81,15 +82,25 @@ export function Dashboard() {
     [getToken],
   );
 
+  // Scans kept on this phone while the database was offline are saved once it answers again.
+  const syncPending = useCallback(async () => {
+    const saved = await flushPending(async (body) => {
+      await api("/api/scans", { method: "POST", body: JSON.stringify(body) });
+      return true;
+    });
+    if (saved) setData(await api<DashboardData>("/api/me"));
+  }, [api]);
+
   const load = useCallback(async () => {
     try {
       const d = await api<DashboardData>("/api/me");
       setData(d);
       setError(null);
+      void syncPending().catch(() => {});
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't load your dashboard.");
     }
-  }, [api]);
+  }, [api, syncPending]);
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -103,6 +114,7 @@ export function Dashboard() {
         if (cancelled) return;
         setData(d);
         setError(null);
+        void syncPending().catch(() => {});
       },
       (e) => {
         if (!cancelled) setError(e instanceof Error ? e.message : "Couldn't load your dashboard.");
@@ -111,7 +123,7 @@ export function Dashboard() {
     return () => {
       cancelled = true;
     };
-  }, [isLoaded, isSignedIn, api, router]);
+  }, [isLoaded, isSignedIn, api, router, syncPending]);
 
   const runScan = async () => {
     if (scanStep !== null) return;

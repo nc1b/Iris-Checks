@@ -138,6 +138,7 @@ export default function PrivacyPage() {
                 <li><strong>iris-chat-messages</strong>: your recent chat history (up to 40 messages)</li>
                 <li><strong>iris-chat-position</strong>: where you dragged the chat button</li>
                 <li><strong>iris.research-log.v1</strong>: results from the pupil reflex test page, kept only on your device so you can export them</li>
+                <li><strong>iris-pending-scans</strong>: if our database is briefly offline when you save a scan, its numbers (never images) wait here and are saved to your account the next time your dashboard opens, then removed</li>
               </ul>
               <p>
                 You can delete your theme and chat data with &quot;Clear saved data&quot; at the bottom of every page, clear the test log from the

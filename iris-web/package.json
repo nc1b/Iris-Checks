@@ -10,7 +10,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test --import ./scripts/scan-bench/alias.mjs \"tests/*.test.ts\""
+    "test": "node --conditions=react-server --test --import ./scripts/scan-bench/alias.mjs \"tests/*.test.ts\""
   },
   "dependencies": {
     "@clerk/nextjs": "^7.10.11",

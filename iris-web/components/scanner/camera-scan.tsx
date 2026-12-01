@@ -51,6 +51,7 @@ import { rateScan } from "@/lib/scan-rating";
 import { greyFrame, type IrisGuess } from "@/lib/eye-search";
 import { EyeTracker, readEye, type EyeReading, type FaceEye, type FrameSource } from "@/lib/eye-tracker";
 import { cn } from "@/lib/utils";
+import { queueScan } from "@/lib/pending-scans";
 import { PhotoMatch, type PhotoState } from "./photo-match";
 
 
@@ -119,6 +120,7 @@ export function CameraScan() {
   const [result, setResult] = useState<CameraScanResult | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [queued, setQueued] = useState(false);
   const [voice, setVoice] = useState(true);
   const [photo, setPhoto] = useState<PhotoState>({ status: "none" });
 
@@ -496,6 +498,7 @@ export function CameraScan() {
     setPhoto({ status: "none" });
     setResult(null);
     setSaveError(null);
+    setQueued(false);
     let streamPromise: Promise<MediaStream> | null = null;
     setWaitingForCamera(false);
     const permissionHint = window.setTimeout(() => setWaitingForCamera(true), 2500);
@@ -575,14 +578,29 @@ export function CameraScan() {
     if (!result) return;
     setSaving(true);
     setSaveError(null);
+    const body = { source: "camera", metrics: { ...result.metrics, ...photoMetrics(photo) } };
+    const keep = () => {
+      if (!queueScan(body)) return false;
+      setQueued(true);
+      setSaving(false);
+      setSaveError("Iris's database is offline right now, so this scan is kept on this phone. It will be added to your dashboard automatically next time you open it.");
+      return true;
+    };
     try {
       const token = await getToken();
-      const res = await fetch("/api/scans", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-        body: JSON.stringify({ source: "camera", metrics: { ...result.metrics, ...photoMetrics(photo) } }),
-      });
-      const json = (await res.json().catch(() => ({}))) as Partial<Scan> & { error?: string };
+      let res: Response;
+      try {
+        res = await fetch("/api/scans", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: JSON.stringify(body),
+        });
+      } catch {
+        if (keep()) return;
+        throw new Error("No connection. Check your internet and try again.");
+      }
+      const json = (await res.json().catch(() => ({}))) as Partial<Scan> & { error?: string; code?: string };
+      if (res.status === 503 && json.code === "db_unreachable" && keep()) return;
       if (!res.ok) throw new Error(json.error || "The scan couldn't be saved.");
       router.push("/dashboard");
     } catch (e) {
@@ -602,7 +620,7 @@ export function CameraScan() {
       ) : null}
 
       {phase === "results" && result ? (
-        <Results result={result} photo={photo} saving={saving || photo.status === "loading"} saveError={saveError} onSave={save} onRetake={openCamera} />
+        <Results result={result} photo={photo} saving={saving || photo.status === "loading"} saveError={saveError} queued={queued} onSave={save} onRetake={openCamera} />
       ) : null}
 
       {cameraOn && (
@@ -941,6 +959,7 @@ function Results({
   photo,
   saving,
   saveError,
+  queued,
   onSave,
   onRetake,
 }: {
@@ -948,6 +967,7 @@ function Results({
   photo: PhotoState;
   saving: boolean;
   saveError: string | null;
+  queued: boolean;
   onSave: () => void;
   onRetake: () => void;
 }) {
@@ -1024,10 +1044,10 @@ function Results({
         <button
           type="button"
           onClick={onSave}
-          disabled={saving}
+          disabled={saving || queued}
           className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-foreground sm:flex-1 text-sm font-semibold text-background transition-opacity hover:opacity-90 disabled:opacity-60"
         >
-          {saving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />} Save to my dashboard
+          {saving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />} {queued ? "Kept on this phone" : "Save to my dashboard"}
         </button>
         <button type="button" onClick={onRetake} className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl border sm:flex-1 text-sm font-medium hover:bg-accent">
           <RotateCcw className="size-4" /> Scan again
