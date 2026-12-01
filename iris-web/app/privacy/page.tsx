@@ -187,7 +187,7 @@ export default function PrivacyPage() {
                 <li><strong>Supabase</strong>: hosts our database</li>
                 <li><strong>Hack Club AI</strong> and its model providers (Anthropic and NVIDIA): process chat messages, scan explanations and eye photos</li>
                 <li><strong>Unsplash</strong>: serves some photos, so your browser loads them from Unsplash&apos;s servers</li>
-                <li><strong>Google</strong>: makes the eye-tracking models. We serve our own copy; your browser only downloads them from Google if that copy can&apos;t load</li>
+                <li><strong>Google</strong> and <strong>jsDelivr</strong>: host the eye-tracking models and software. We serve our own copy; your browser only downloads them from Google or jsDelivr if that copy can&apos;t load</li>
               </ul>
               <p>
                 We may also share information if the law requires it or to protect the safety of people or the website. We <strong>do not sell</strong>{" "}

@@ -1,12 +1,14 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
+import { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } from "next/constants";
 import type { NextConfig } from "next";
+import { mediapipeVersion, prepareMediapipe } from "./scripts/prepare-mediapipe.mjs";
 
-// MediaPipe's runtime is served from /mediapipe/<version>/ (scripts/copy-mediapipe-wasm.mjs).
-const mediapipeVersion = JSON.parse(readFileSync(path.join(process.cwd(), "node_modules/@mediapipe/tasks-vision/package.json"), "utf8")).version as string;
+// MediaPipe's runtime is served from /mp/<version>/wasm and its models from /mp/models (see
+// scripts/prepare-mediapipe.mjs). The files are prepared here, not in an npm prebuild step, because Vercel runs
+// `next build` directly and an npm pre-script never runs there.
+const root = process.cwd();
 
 const nextConfig: NextConfig = {
-  env: { NEXT_PUBLIC_MEDIAPIPE_VERSION: mediapipeVersion },
+  env: { NEXT_PUBLIC_MEDIAPIPE_VERSION: mediapipeVersion(root) },
   cacheComponents: true,
   partialPrefetching: true,
   poweredByHeader: false,
@@ -29,7 +31,7 @@ const nextConfig: NextConfig = {
       },
       {
         // Versioned paths (runtime by package version, models by model version), so they can be kept for good.
-        source: "/mediapipe/:path*",
+        source: "/mp/:path*",
         headers: [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }],
       },
     ];
@@ -47,4 +49,7 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+export default async function config(phase: string): Promise<NextConfig> {
+  if (phase === PHASE_PRODUCTION_BUILD || phase === PHASE_DEVELOPMENT_SERVER) await prepareMediapipe(root);
+  return nextConfig;
+}

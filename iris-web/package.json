@@ -3,9 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "copy-wasm": "node scripts/copy-mediapipe-wasm.mjs",
-    "predev": "npm run copy-wasm",
-    "prebuild": "npm run copy-wasm",
+    "copy-wasm": "node scripts/prepare-mediapipe.mjs",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",

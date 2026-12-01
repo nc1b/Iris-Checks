@@ -76,8 +76,8 @@ export default function CookiesPage() {
                 cookies through those images.
               </li>
               <li>
-                <strong>Google</strong> hosts the eye-tracking models. Iris serves its own copy, and only asks Google&apos;s servers if that copy can&apos;t
-                load.
+                <strong>Google</strong> and <strong>jsDelivr</strong> host the eye-tracking models and software. Iris serves its own copy, and only
+                asks their servers if that copy can&apos;t load. Neither sets cookies for this.
               </li>
             </ul>
           ),

@@ -2,7 +2,7 @@
 
 import { useAuth } from "@clerk/nextjs";
 import type { FaceLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
-import { createWithFallback, FACE_LANDMARKER_MODEL_URLS, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
+import { createWithFallback, FACE_LANDMARKER_MODEL_URLS } from "@/lib/mediapipe";
 import { AlertTriangle, ArrowLeft, Camera, Check, CheckCircle2, CircleDashed, Hand, Loader2, RotateCcw, Save, Volume2, VolumeX, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -541,11 +541,12 @@ export function CameraScan() {
         old?.close();
         void (async () => {
           try {
-            const vision = await import("@mediapipe/tasks-vision");
-            const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
             landmarkerRef.current = (
-              await createWithFallback(FACE_LANDMARKER_MODEL_URLS.slice(), (url) =>
-                vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: url, delegate: "CPU" }, runningMode: "VIDEO", numFaces: 1 }),
+              await createWithFallback(
+                FACE_LANDMARKER_MODEL_URLS,
+                (vision, fileset, url, delegate) =>
+                  vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: url, delegate }, runningMode: "VIDEO", numFaces: 1 }),
+                ["CPU"],
               )
             ).model;
             delegateRef.current = "CPU";
@@ -715,9 +716,7 @@ export function CameraScan() {
 
   const loadTracker = useCallback(async () => {
     if (landmarkerRef.current) return;
-    const vision = await import("@mediapipe/tasks-vision");
-    const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-    const { model, delegate } = await createWithFallback(FACE_LANDMARKER_MODEL_URLS, (url, d) =>
+    const { model, delegate } = await createWithFallback(FACE_LANDMARKER_MODEL_URLS, (vision, fileset, url, d) =>
       vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: url, delegate: d }, runningMode: "VIDEO", numFaces: 1 }),
     );
     delegateRef.current = delegate;
