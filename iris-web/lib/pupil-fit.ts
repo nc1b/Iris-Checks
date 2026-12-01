@@ -17,6 +17,9 @@ const SIDE_DIRS = (() => {
   for (const base of [0, Math.PI]) for (let a = -50; a <= 50; a += 10) out.push([Math.cos(base + (a * Math.PI) / 180), Math.sin(base + (a * Math.PI) / 180)]);
   return out;
 })();
+// Beside the iris, where the white of the eye shows (not up and down, where the lids are).
+const WHITE_DIRS = SIDE_DIRS.filter(([, s]) => Math.abs(s) <= 0.5);
+const GLARE_OVER_WHITE = 0.97;
 
 type Planes = { w: number; h: number; luma: Float32Array; red: Float32Array; white: Float32Array; raw: Float32Array; glare: Uint8Array };
 
@@ -297,7 +300,12 @@ export function fitEye(img: ImageData, guess: Circle, sizeTolerance = 0.35): Eye
 
   const tissue0 = quantile(ringSamples(P, P.luma, guess.x, guess.y, guess.r * 0.55, guess.r * 0.85, SIDE_DIRS), 0.5);
   if (!Number.isFinite(tissue0)) return empty;
-  if (tissue0 < 200) markGlare(P, Math.min(240, tissue0 + Math.max(35, 0.4 * (255 - tissue0))), { x: guess.x, y: guess.y, r: guess.r * 1.05 });
+  // Glare (the screen's reflection on the cornea) is at least as bright as the white of the eye. A cloudy lens
+  // makes the pupil grey, often brighter than a brown iris but darker than the white, so the glare cut-off never
+  // drops below the white. Otherwise a cataract's grey pupil is masked as glare and the cataract check can't see it.
+  const white0 = quantile(ringSamples(P, P.luma, guess.x, guess.y, guess.r * 1.15, guess.r * 1.3, WHITE_DIRS, 3), 0.6);
+  const glareFrom = Math.max(tissue0 + Math.max(35, 0.4 * (255 - tissue0)), Number.isFinite(white0) ? white0 * GLARE_OVER_WHITE : 0);
+  if (tissue0 < 200) markGlare(P, Math.min(240, glareFrom), { x: guess.x, y: guess.y, r: guess.r * 1.05 });
 
   const fitted = fitLimbus(P, guess);
   const iris = fitted && Math.abs(fitted.r / guess.r - 1) <= sizeTolerance ? fitted : null;

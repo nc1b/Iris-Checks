@@ -345,8 +345,12 @@ export function combineEyes(recordings: Record<PersonEye, EyeRecording | null>):
   set("latency", avg("latency"), 3);
   set("velocity", avg("velocity"), 2);
 
-  if (eyes.left?.usable) set("leftLitAmplitude", eyes.left.analysis.metrics.amplitude, 1);
-  if (eyes.right?.usable) set("rightLitAmplitude", eyes.right.analysis.metrics.amplitude, 1);
+  // A cloudy lens dims the light reaching the retina, so that eye reacts less, as if its nerve were weak, and its
+  // grey pupil's edge is hard to trace, so its size is off. The two eyes' reactions and sizes are compared only
+  // when each lens was measured clear; an unmeasured lens could hide a cataract.
+  const lensClear = (e: EyeResult | null) => !!e?.usable && e.haze !== null;
+  if (lensClear(eyes.left)) set("leftLitAmplitude", eyes.left!.analysis.metrics.amplitude, 1);
+  if (lensClear(eyes.right)) set("rightLitAmplitude", eyes.right!.analysis.metrics.amplitude, 1);
   const sameLight = Math.abs((recordings.left?.screen ?? 0) - (recordings.right?.screen ?? 0)) <= 0.1;
   if (!sameLight) {
     delete metrics.leftLitAmplitude;
@@ -356,7 +360,7 @@ export function combineEyes(recordings: Record<PersonEye, EyeRecording | null>):
     const strong = Math.max(metrics.leftLitAmplitude, metrics.rightLitAmplitude);
     if (strong > 0) metrics.reflexBalance = round(Math.min(metrics.leftLitAmplitude, metrics.rightLitAmplitude) / strong, 3);
   }
-  if (eyes.left?.restingMm != null && eyes.right?.restingMm != null) {
+  if (lensClear(eyes.left) && lensClear(eyes.right) && eyes.left?.restingMm != null && eyes.right?.restingMm != null) {
     set("sizeDiffMm", Math.abs(eyes.left.restingMm - eyes.right.restingMm), 2);
   }
 
