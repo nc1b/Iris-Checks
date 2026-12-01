@@ -48,7 +48,7 @@ export function AnnotatedPhoto({ photo, className }: { photo: CapturedPhoto; cla
         ctx.fill();
       }
     };
-    img.src = photo.dataUrl;
+    img.src = photo.url;
   }, [photo]);
   return <canvas ref={ref} role="img" aria-label="Your eye photo, with the iris and pupil the phone found marked on it" className={cn("w-full rounded-2xl border bg-black", className)} />;
 }

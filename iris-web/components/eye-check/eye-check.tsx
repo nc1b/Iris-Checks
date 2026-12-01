@@ -3,9 +3,10 @@
 import { useAuth } from "@clerk/nextjs";
 import { AlertTriangle, ArrowLeft, Camera, Check, ChevronDown, Info, Loader2, RotateCcw, Smartphone, Users } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { PhotoMatch } from "@/components/scanner/photo-match";
-import type { CapturedPhoto } from "@/lib/eye-capture";
+import { photoFromFile, releasePhoto, type CapturedPhoto } from "@/lib/eye-capture";
+import { photoParts, postForm, type UploadProgress } from "@/lib/eye-upload";
 import { embedEyePhoto, loadEyeEmbedder, type PhotoMatchResponse } from "@/lib/eye-photo";
 import type { Category, PhotoAnalysis, QualityProblem } from "@/lib/eye-check-types";
 import { CLINICAL_REVIEW, EMPTY_SYMPTOMS, RED_FLAGS, triage, type Symptoms, type Triage, type Urgency } from "@/lib/eye-symptoms";
@@ -80,91 +81,213 @@ const MODEL_RETAKE: Partial<Record<QualityProblem, { title: string; fix: string 
   cropped: { title: "Part of the eye is cut off", fix: "Centre the whole eye, including both corners, inside the oval." },
 };
 
+const DRAFT_KEY = "iris-eye-check-draft";
+type PhotoEye = "left" | "right";
+type ReviewProgress = UploadProgress | null;
+
+function readDraft(): { symptoms: Symptoms; photoEye: PhotoEye | null } | null {
+  try {
+    const d = JSON.parse(sessionStorage.getItem(DRAFT_KEY) ?? "null");
+    return d && typeof d === "object" && d.symptoms ? { symptoms: { ...EMPTY_SYMPTOMS, ...d.symptoms }, photoEye: d.photoEye === "left" || d.photoEye === "right" ? d.photoEye : null } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function EyeCheck() {
   const { isSignedIn, getToken } = useAuth();
   const [step, setStep] = useState<Step>("symptoms");
   const [symptoms, setSymptoms] = useState<Symptoms>(EMPTY_SYMPTOMS);
+  const [photoEye, setPhotoEye] = useState<PhotoEye | null>(null);
   const [facing, setFacing] = useState<Facing>("environment");
   const [photo, setPhoto] = useState<CapturedPhoto | null>(null);
   const [result, setResult] = useState<CheckResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [match, setMatch] = useState<MatchState>({ status: "none" });
+  const [progress, setProgress] = useState<ReviewProgress>(null);
   const advice = useMemo(() => triage(symptoms), [symptoms]);
+  // Each photo attempt gets an id; a match or review that finishes after a retake or camera switch is ignored.
+  const attemptRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const firstStep = useRef(true);
+  const eye: PhotoEye | null = symptoms.eye === "left" || symptoms.eye === "right" ? symptoms.eye : photoEye;
+
+  // Answers survive a trip to the sign-in page. sessionStorage exists only in the browser, so the saved answers
+  // are read after the prerendered page has loaded rather than during render.
+  useEffect(() => {
+    const draft = readDraft();
+    if (draft) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setSymptoms(draft.symptoms);
+      setPhotoEye(draft.photoEye);
+      if (new URLSearchParams(window.location.search).get("step") === "camera") setStep("camera-choice");
+    }
+  }, []);
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ symptoms, photoEye }));
+    } catch {}
+  }, [symptoms, photoEye]);
+
+  // Each new step moves focus and scroll to its heading, so it's never left off-screen and screen readers announce it.
+  useEffect(() => {
+    if (firstStep.current) {
+      firstStep.current = false;
+      return;
+    }
+    if (step === "camera") return;
+    const heading = document.querySelector<HTMLElement>("[data-step-heading]");
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }, [step]);
 
   useEffect(() => {
     if (step === "review") loadEyeEmbedder().catch(() => {});
   }, [step]);
 
-  async function runMatch(p: CapturedPhoto, token: string | null) {
-    if (!p.eyeCanvas || !p.quality.ok) return setMatch({ status: "none" });
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  async function runMatch(p: CapturedPhoto, token: string | null, attempt: number, signal: AbortSignal) {
+    if (!p.eyeCanvas || !p.quality.ok || !eye) return setMatch({ status: "none" });
     setMatch({ status: "loading" });
     try {
-      const side = symptoms.eye === "left" ? "left" : "right";
       const embedding = await embedEyePhoto(p.eyeCanvas);
       const res = await fetch("/api/photo-match", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-        body: JSON.stringify({ eyes: { [side]: embedding } }),
-        signal: AbortSignal.timeout(45_000),
+        body: JSON.stringify({ eyes: { [eye]: embedding } }),
+        signal: anySignal([signal, timeoutSignal(45_000)]),
       });
       const json = (await res.json().catch(() => ({}))) as PhotoMatchResponse & { error?: string };
       if (!res.ok) throw new Error(json.error || "The photo match didn't finish.");
-      setMatch({ status: "done", data: json });
+      if (attempt === attemptRef.current) setMatch({ status: "done", data: json });
     } catch (e) {
+      if (attempt !== attemptRef.current || (e instanceof DOMException && e.name === "AbortError")) return;
       setMatch({ status: "error", error: e instanceof Error && e.name !== "TimeoutError" ? e.message : "The photo match took too long." });
     }
   }
-  const eyeLabel = symptoms.eye === "left" ? "left eye" : symptoms.eye === "right" ? "right eye" : "eye";
+  const eyeLabel = eye ? `${eye} eye` : "eye";
 
   async function analyse() {
     if (!photo) return;
+    const parts = photoParts(photo.blob, photo.enhancedBlob);
+    if (!parts) return setError("That photo is too large to send. Please retake it.");
+    const attempt = attemptRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setStep("analysing");
     setError(null);
+    setProgress({ phase: "uploading", fraction: 0 });
     try {
-      const token = await Promise.race([getToken(), new Promise<null>((r) => setTimeout(() => r(null), 10_000))]);
-      void runMatch(photo, token);
-      const res = await fetch("/api/eye-check", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-        body: JSON.stringify({ image: photo.dataUrl, enhanced: photo.enhancedUrl, symptoms }),
-        signal: AbortSignal.timeout(300_000),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(json.error ?? "The photo couldn't be reviewed. Please try again.");
-      setResult(json as CheckResponse);
+      const token = await Promise.race([
+        getToken(),
+        new Promise<null>((r) => setTimeout(() => r(null), 10_000)),
+        new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new DOMException("Cancelled", "AbortError")), { once: true })),
+      ]);
+      void runMatch(photo, token, attempt, controller.signal);
+      const form = new FormData();
+      form.append("image", parts.image, "eye.jpg");
+      if (parts.enhanced) form.append("enhanced", parts.enhanced, "eye-enhanced.jpg");
+      form.append("symptoms", JSON.stringify({ ...symptoms, eye: eye ?? symptoms.eye }));
+      const { status, json } = await postForm("/api/eye-check", form, { token, signal: controller.signal, onProgress: setProgress });
+      if (attempt !== attemptRef.current) return;
+      if (status === 401) throw new Error("Please sign in to get your result. Your answers and photo choice are kept.");
+      if (status < 200 || status >= 300) throw new Error((json.error as string) ?? "The photo couldn't be reviewed. Please try again.");
+      setResult(json as unknown as CheckResponse);
       setStep("result");
     } catch (e) {
-      setError(e instanceof Error && e.name !== "TimeoutError" ? e.message : "The review took too long. Please try again.");
+      if (attempt !== attemptRef.current) return;
+      const cancelled = e instanceof DOMException && e.name === "AbortError";
+      setError(cancelled ? "Cancelled. Your photo is still here." : e instanceof Error ? e.message : "The review didn't finish. Please try again.");
       setStep("review");
+    } finally {
+      if (attempt === attemptRef.current) setProgress(null);
     }
   }
 
-  function retake() {
+  function cancelReview() {
+    abortRef.current?.abort();
+  }
+
+  function retake(next?: PhotoEye) {
+    attemptRef.current++;
+    abortRef.current?.abort();
+    releasePhoto(photo);
     setPhoto(null);
     setResult(null);
     setMatch({ status: "none" });
     setError(null);
+    setProgress(null);
+    if (next) setPhotoEye(next);
     setStep("camera");
   }
 
+  function useNativeCamera() {
+    fileRef.current?.click();
+  }
+
+  async function onFile(file: File | undefined) {
+    if (!file) return;
+    const attempt = ++attemptRef.current;
+    setError(null);
+    try {
+      const p = await photoFromFile(file);
+      if (attempt !== attemptRef.current) return releasePhoto(p);
+      releasePhoto(photo);
+      setPhoto(p);
+      setStep("review");
+    } catch (e) {
+      if (attempt !== attemptRef.current) return;
+      setError(e instanceof Error ? e.message : "That photo couldn't be opened.");
+      setStep(photo ? "review" : "camera-choice");
+    }
+  }
+
+  const fileInput = (
+    <input
+      ref={fileRef}
+      type="file"
+      accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+      capture={facing === "user" ? "user" : "environment"}
+      className="sr-only"
+      tabIndex={-1}
+      aria-hidden
+      onChange={(e) => {
+        void onFile(e.target.files?.[0]);
+        e.target.value = "";
+      }}
+    />
+  );
+
   if (step === "camera") {
     return (
-      <EyeCamera
-        facing={facing}
-        eyeLabel={eyeLabel}
-        avoidTorch={symptoms.lightSensitivity || symptoms.pain === "moderate"}
-        onFacing={setFacing}
-        onClose={() => setStep(photo ? "review" : "camera-choice")}
-        onCapture={(p) => {
-          setPhoto(p);
-          setStep("review");
-        }}
-      />
+      <>
+        {fileInput}
+        <EyeCamera
+          facing={facing}
+          eyeLabel={eyeLabel}
+          avoidTorch={symptoms.lightSensitivity || symptoms.pain === "moderate"}
+          onFacing={setFacing}
+          onClose={() => setStep(photo ? "review" : "camera-choice")}
+          onUseNative={useNativeCamera}
+          onCapture={(p) => {
+            attemptRef.current++;
+            releasePhoto(photo);
+            setPhoto(p);
+            setStep("review");
+          }}
+        />
+      </>
     );
   }
 
+  const urgent = advice.urgency === "emergency" || advice.urgency === "same_day";
+
   return (
     <main className="mx-auto max-w-xl px-5 pb-16 pt-6">
+      {fileInput}
       <Link href="/dashboard" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
         <ArrowLeft className="size-4" /> Dashboard
       </Link>
@@ -176,7 +299,7 @@ export function EyeCheck() {
 
       <Progress step={step} />
 
-      {(advice.urgency === "emergency" || advice.urgency === "same_day") && <UrgentPanel triage={advice} />}
+      {urgent && step !== "symptoms" && step !== "result" && <UrgentPanel triage={advice} />}
 
       {step === "symptoms" && (
         <SymptomForm symptoms={symptoms} onChange={setSymptoms} advice={advice} onNext={() => setStep("camera-choice")} />
@@ -186,19 +309,44 @@ export function EyeCheck() {
         <CameraChoice
           eyeLabel={eyeLabel}
           signedIn={isSignedIn !== false}
+          needsEye={symptoms.eye === "both" || symptoms.eye === ""}
+          photoEye={eye}
+          onEye={setPhotoEye}
+          error={error}
           onBack={() => setStep("symptoms")}
+          onNative={useNativeCamera}
           onPick={(f) => {
             setFacing(f);
+            setError(null);
             setStep("camera");
           }}
         />
       )}
 
       {(step === "review" || step === "analysing") && photo && (
-        <Review photo={photo} busy={step === "analysing"} error={error} onRetake={retake} onAnalyse={analyse} facing={facing} />
+        <Review
+          photo={photo}
+          busy={step === "analysing"}
+          progress={progress}
+          error={error}
+          onRetake={() => retake()}
+          onAnalyse={analyse}
+          onCancel={cancelReview}
+          facing={facing}
+          eye={eye}
+        />
       )}
 
-      {step === "result" && result && <Result result={result} photo={photo} match={match} onRetake={retake} />}
+      {step === "result" && result && (
+        <Result
+          result={result}
+          photo={photo}
+          match={match}
+          onRetake={() => retake()}
+          other={symptoms.eye === "both" && eye ? (eye === "left" ? "right" : "left") : null}
+          onOther={(e) => retake(e)}
+        />
+      )}
 
       <CanCannot />
 
@@ -207,6 +355,25 @@ export function EyeCheck() {
       </p>
     </main>
   );
+}
+
+function timeoutSignal(ms: number) {
+  const c = new AbortController();
+  setTimeout(() => c.abort(new DOMException("Timed out", "TimeoutError")), ms);
+  return c.signal;
+}
+
+// AbortSignal.any isn't in every supported browser yet (Safari 17.4+), so combine signals by hand.
+function anySignal(signals: AbortSignal[]) {
+  const c = new AbortController();
+  for (const s of signals) {
+    if (s.aborted) {
+      c.abort(s.reason);
+      break;
+    }
+    s.addEventListener("abort", () => c.abort(s.reason), { once: true });
+  }
+  return c.signal;
 }
 
 function Progress({ step }: { step: Step }) {
@@ -226,8 +393,24 @@ function Progress({ step }: { step: Step }) {
   );
 }
 
-function UrgentPanel({ triage: t }: { triage: Triage }) {
+// Shown next to the answer that triggered it and again right before Continue, so it's on screen whichever way the
+// person scrolls. Only the first one is announced.
+function UrgentPanel({ triage: t, compact = false }: { triage: Triage; compact?: boolean }) {
   const text = URGENCY_TEXT[t.urgency];
+  if (compact)
+    return (
+      <div className="mt-6 rounded-2xl border-2 border-foreground p-4 text-sm" data-testid="urgent-reminder">
+        <p className="flex items-center gap-2 font-semibold">
+          <AlertTriangle className="size-5 shrink-0" /> {text.title}
+        </p>
+        <p className="mt-1 text-muted-foreground">{text.body} You don&apos;t need to finish the photo check first.</p>
+        {t.urgency === "emergency" && (
+          <a href="tel:911" className="mt-3 inline-flex h-12 items-center rounded-xl bg-foreground px-4 text-sm font-semibold text-background">
+            Call 911
+          </a>
+        )}
+      </div>
+    );
   return (
     <section role="alert" className="mt-6 rounded-2xl border-2 border-foreground bg-foreground p-4 text-background" data-testid="urgent-panel">
       <p className="flex items-center gap-2 font-semibold">
@@ -240,7 +423,7 @@ function UrgentPanel({ triage: t }: { triage: Triage }) {
       </ul>
       <p className="mt-2 text-sm opacity-90">{text.body} You don&apos;t need to finish the photo check first.</p>
       {t.urgency === "emergency" && (
-        <a href="tel:911" className="mt-3 inline-flex h-10 items-center rounded-xl bg-background px-4 text-sm font-semibold text-foreground">
+        <a href="tel:911" className="mt-3 inline-flex h-12 items-center rounded-xl bg-background px-4 text-sm font-semibold text-foreground">
           Call 911
         </a>
       )}
@@ -303,7 +486,9 @@ function SymptomForm({
   const toggleFlag = (id: string, on: boolean) => set("redFlags", on ? [...s.redFlags, id] : s.redFlags.filter((f) => f !== id));
   return (
     <section className="mt-6">
-      <h2 className="text-lg font-semibold">First, is any of this happening?</h2>
+      <h2 className="text-lg font-semibold outline-none" data-step-heading tabIndex={-1}>
+        First, is any of this happening?
+      </h2>
       <p className="mt-1 text-sm text-muted-foreground">Tick anything that applies. If you tick one, you&apos;ll see what to do right away.</p>
       <div className="mt-3 space-y-2">
         {RED_FLAGS.map((f) => (
@@ -312,6 +497,7 @@ function SymptomForm({
           </Toggle>
         ))}
       </div>
+      {(advice.urgency === "emergency" || advice.urgency === "same_day") && s.redFlags.length > 0 && <UrgentPanel triage={advice} />}
 
       <h2 className="mt-8 text-lg font-semibold">About the eye</h2>
       <Choice
@@ -393,6 +579,8 @@ function SymptomForm({
         </div>
       )}
 
+      {(advice.urgency === "emergency" || advice.urgency === "same_day") && <UrgentPanel triage={advice} compact />}
+
       <button
         type="button"
         onClick={onNext}
@@ -404,14 +592,80 @@ function SymptomForm({
   );
 }
 
-function CameraChoice({ eyeLabel, signedIn, onBack, onPick }: { eyeLabel: string; signedIn: boolean; onBack: () => void; onPick: (f: Facing) => void }) {
+function CameraChoice({
+  eyeLabel,
+  signedIn,
+  needsEye,
+  photoEye,
+  onEye,
+  error,
+  onBack,
+  onNative,
+  onPick,
+}: {
+  eyeLabel: string;
+  signedIn: boolean;
+  needsEye: boolean;
+  photoEye: "left" | "right" | null;
+  onEye: (e: "left" | "right") => void;
+  error: string | null;
+  onBack: () => void;
+  onNative: () => void;
+  onPick: (f: Facing) => void;
+}) {
+  // The result needs an account, so sign-in comes before the photo. The answers are kept through sign-in.
+  const blocked = !signedIn || (needsEye && !photoEye);
   return (
     <section className="mt-6">
-      <h2 className="text-lg font-semibold">Choose a camera</h2>
+      {!signedIn && (
+        <div className="mb-6 rounded-2xl border-2 border-foreground p-4">
+          <h2 className="text-lg font-semibold outline-none" data-step-heading tabIndex={-1}>
+            Sign in to get your result
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">The photo review is for signed-in users. Your answers are kept, and you&apos;ll come straight back here.</p>
+          <Link
+            href={`/sign-in?next=${encodeURIComponent("/dashboard/eye-check")}`}
+            className="mt-3 inline-flex h-12 w-full items-center justify-center rounded-2xl bg-foreground text-sm font-semibold text-background"
+          >
+            Sign in
+          </Link>
+          <Link href={`/sign-up?next=${encodeURIComponent("/dashboard/eye-check")}`} className="mt-2 block text-center text-sm underline underline-offset-4">
+            Create an account
+          </Link>
+        </div>
+      )}
+      {needsEye && (
+        <fieldset className="mb-6">
+          <legend className="text-lg font-semibold">Which eye are you photographing now?</legend>
+          <p className="mt-1 text-sm text-muted-foreground">One photo at a time. You can check the other eye after this one.</p>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            {(["left", "right"] as const).map((e) => (
+              <button
+                key={e}
+                type="button"
+                aria-pressed={photoEye === e}
+                onClick={() => onEye(e)}
+                className={cn("h-12 rounded-xl border text-sm font-medium", photoEye === e ? "border-foreground bg-foreground text-background" : "hover:bg-accent")}
+              >
+                My {e} eye
+              </button>
+            ))}
+          </div>
+        </fieldset>
+      )}
+      <h2 className="text-lg font-semibold outline-none" {...(signedIn ? { "data-step-heading": true, tabIndex: -1 } : {})}>
+        Choose a camera
+      </h2>
+      {error && (
+        <p role="alert" className="mt-3 rounded-2xl border border-foreground/40 px-4 py-3 text-sm">
+          {error}
+        </p>
+      )}
       <button
         type="button"
+        disabled={blocked}
         onClick={() => onPick("environment")}
-        className="mt-3 w-full rounded-2xl border-2 border-foreground p-4 text-left transition-colors hover:bg-accent"
+        className="mt-3 w-full rounded-2xl border-2 border-foreground p-4 text-left transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
       >
         <p className="flex items-center gap-2 font-semibold">
           <Users className="size-5" /> Rear camera, with a helper
@@ -425,7 +679,12 @@ function CameraChoice({ eyeLabel, signedIn, onBack, onPick }: { eyeLabel: string
           <li>The helper holds the phone level with your {eyeLabel}, about 10–15 cm (4–6 in) away, fits the eye in the oval and taps it to focus.</li>
         </ol>
       </button>
-      <button type="button" onClick={() => onPick("user")} className="mt-3 w-full rounded-2xl border p-4 text-left transition-colors hover:bg-accent">
+      <button
+        type="button"
+        disabled={blocked}
+        onClick={() => onPick("user")}
+        className="mt-3 w-full rounded-2xl border p-4 text-left transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+      >
         <p className="flex items-center gap-2 font-semibold">
           <Smartphone className="size-5" /> Front camera, on your own
         </p>
@@ -434,6 +693,15 @@ function CameraChoice({ eyeLabel, signedIn, onBack, onPick }: { eyeLabel: string
           results more often inconclusive.
         </p>
       </button>
+      <button
+        type="button"
+        disabled={blocked}
+        onClick={onNative}
+        className="mt-3 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl border text-sm font-medium hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <Camera className="size-4" /> Use my phone&apos;s camera app or a saved photo
+      </button>
+      {needsEye && !photoEye && signedIn && <p className="mt-3 text-sm text-muted-foreground">Choose which eye first.</p>}
       <div className="mt-4 rounded-2xl bg-muted/50 p-4 text-sm text-muted-foreground">
         <p className="font-medium text-foreground">Lighting</p>
         <p className="mt-1">
@@ -441,8 +709,7 @@ function CameraChoice({ eyeLabel, signedIn, onBack, onPick }: { eyeLabel: string
           but room light is usually clearer and more comfortable.
         </p>
       </div>
-      {!signedIn && <p className="mt-4 text-sm">Please sign in to get your result.</p>}
-      <button type="button" onClick={onBack} className="mt-4 text-sm text-muted-foreground underline underline-offset-4">
+      <button type="button" onClick={onBack} className="mt-4 min-h-12 text-sm text-muted-foreground underline underline-offset-4">
         Back to questions
       </button>
     </section>
@@ -457,16 +724,22 @@ function Review({
   photo,
   facing,
   busy,
+  progress,
   error,
+  eye,
   onRetake,
   onAnalyse,
+  onCancel,
 }: {
   photo: CapturedPhoto;
   facing: Facing;
   busy: boolean;
+  progress: UploadProgress | null;
   error: string | null;
+  eye: "left" | "right" | null;
   onRetake: () => void;
   onAnalyse: () => void;
+  onCancel: () => void;
 }) {
   const q = photo.quality;
   const advice = coach({
@@ -481,7 +754,10 @@ function Review({
   const good = q.ok && ready;
   return (
     <section className="mt-6" data-testid="review">
-      <h2 className="text-lg font-semibold">{good ? "Photo looks good" : "Let's retake this photo"}</h2>
+      <h2 className="text-lg font-semibold outline-none" data-step-heading tabIndex={-1}>
+        {good ? "Photo looks good" : "Let's retake this photo"}
+        {eye ? <span className="ml-2 text-sm font-normal text-muted-foreground">Your {eye} eye</span> : null}
+      </h2>
       <AnnotatedPhoto photo={photo} className="mt-3" />
       <p className="mt-2 text-xs text-muted-foreground">
         {photo.cropW}×{photo.cropH} camera pixels from a {photo.frameW}×{photo.frameH} frame · {Math.round(photo.bytes / 1024)} KB. Cropped from the original
@@ -523,6 +799,22 @@ function Review({
         Iris doesn&apos;t save the photo.
       </p>
 
+      {busy && progress && (
+        <div className="mt-4 rounded-2xl border p-4 text-sm" role="status" aria-live="polite">
+          <p className="font-medium">{progress.phase === "uploading" ? "Sending the photo…" : "Looking at the photo…"}</p>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted">
+            <div
+              className={cn("h-full rounded-full bg-foreground transition-[width]", progress.phase === "analysing" && "animate-pulse")}
+              style={{ width: `${progress.phase === "uploading" ? Math.round(progress.fraction * 40) : 70}%` }}
+            />
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">This usually takes 10–40 seconds. You can cancel and keep this photo.</p>
+          <button type="button" onClick={onCancel} className="mt-3 inline-flex h-12 w-full items-center justify-center rounded-2xl border text-sm font-medium hover:bg-accent">
+            Cancel
+          </button>
+        </div>
+      )}
+
       <div className="mt-4 flex gap-2">
         <button
           type="button"
@@ -545,7 +837,7 @@ function Review({
           )}
         >
           {busy ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
-          {busy ? "Looking at the photo…" : good ? "Check this photo" : "Check it anyway"}
+          {busy ? "Working…" : error ? "Try again" : good ? "Check this photo" : "Check it anyway"}
         </button>
       </div>
     </section>
@@ -574,21 +866,38 @@ const OBSERVATION_VALUES: Record<string, string> = {
   cannot_assess: "Can't tell from this photo",
 };
 
-function Result({ result, photo, match, onRetake }: { result: CheckResponse; photo: CapturedPhoto | null; match: MatchState; onRetake: () => void }) {
+function Result({
+  result,
+  photo,
+  match,
+  onRetake,
+  other,
+  onOther,
+}: {
+  result: CheckResponse;
+  photo: CapturedPhoto | null;
+  match: MatchState;
+  onRetake: () => void;
+  other: "left" | "right" | null;
+  onOther: (e: "left" | "right") => void;
+}) {
   const a = result.analysis;
 
   if (!a.quality.usable) {
     const fix = MODEL_RETAKE[a.quality.problem] ?? RETAKE[PROBLEM_TO_ISSUE[a.quality.problem] ?? "low_contrast"];
     return (
       <section className="mt-6" data-testid="result-unusable">
+        <TriageFirst urgency={result.triage.urgency} reasons={result.triage.reasons} />
         <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">About the photo, not your eye</p>
-        <h2 className="mt-1 text-xl font-semibold">{fix.title}</h2>
+        <h2 className="mt-1 text-xl font-semibold outline-none" data-step-heading tabIndex={-1}>
+          {fix.title}
+        </h2>
         {a.quality.explanation && <p className="mt-2 text-sm text-muted-foreground">{a.quality.explanation}</p>}
         <div className="mt-4 rounded-2xl border p-4 text-sm">
           <p className="font-medium">How to fix it</p>
           <p className="mt-1 text-muted-foreground">{fix.fix}</p>
         </div>
-        <TriageCard urgency={result.triage.urgency} reasons={result.triage.reasons} />
+        {!isUrgent(result.triage.urgency) && <TriageCard urgency={result.triage.urgency} reasons={result.triage.reasons} />}
         <button
           type="button"
           onClick={onRetake}
@@ -608,8 +917,11 @@ function Result({ result, photo, match, onRetake }: { result: CheckResponse; pho
 
   return (
     <section className="mt-6" data-testid={a.category === "inconclusive" ? "result-inconclusive" : "result-finding"}>
+      <TriageFirst urgency={urgency} reasons={reasons} />
       <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">What the photo shows · educational, not a diagnosis</p>
-      <h2 className="mt-1 text-xl font-semibold">{text.title}</h2>
+      <h2 className="mt-1 text-xl font-semibold outline-none" data-step-heading tabIndex={-1}>
+        {text.title}
+      </h2>
       {a.summary && <p className="mt-2 text-sm">{a.summary}</p>}
       <p className="mt-2 text-sm text-muted-foreground">{text.body}</p>
       <p className="mt-2 text-xs text-muted-foreground">How sure: {a.confidence === "high" ? "fairly sure" : a.confidence === "medium" ? "somewhat sure" : "not very sure"}.</p>
@@ -626,7 +938,7 @@ function Result({ result, photo, match, onRetake }: { result: CheckResponse; pho
         </dl>
       </div>
 
-      <TriageCard urgency={urgency} reasons={reasons} />
+      {!isUrgent(urgency) && <TriageCard urgency={urgency} reasons={reasons} />}
 
       <CataractCard analysis={a} match={match} photo={photo} />
       <ConditionCard name="Glaucoma" verdict={glaucomaVerdict(a)}>
@@ -636,7 +948,16 @@ function Result({ result, photo, match, onRetake }: { result: CheckResponse; pho
       {photo && <PhoneFindings eye={photo.eye} quality={photo.quality} />}
       <PhotoMatch photo={match} single flagLabel="Leans cataract-like" />
 
-      <button type="button" onClick={onRetake} className="mt-6 inline-flex h-11 w-full items-center justify-center gap-2 rounded-2xl border text-sm font-medium">
+      {other && (
+        <button
+          type="button"
+          onClick={() => onOther(other)}
+          className="mt-6 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-foreground text-sm font-semibold text-background"
+        >
+          <Camera className="size-4" /> Now check my {other} eye
+        </button>
+      )}
+      <button type="button" onClick={onRetake} className="mt-3 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl border text-sm font-medium">
         <RotateCcw className="size-4" /> Take another photo
       </button>
     </section>
@@ -660,6 +981,23 @@ function GlaucomaNote() {
         </Link>{" "}
         compares how your two pupils react to light, and an eye exam measures eye pressure and looks at the optic nerve.
       </p>
+    </div>
+  );
+}
+
+const isUrgent = (u: Urgency) => u === "emergency" || u === "same_day";
+
+// Urgent next steps go first on the result, above the photo and the details.
+function TriageFirst({ urgency, reasons }: { urgency: Urgency; reasons: string[] }) {
+  if (!isUrgent(urgency)) return null;
+  return (
+    <div className="mb-4">
+      <TriageCard urgency={urgency} reasons={reasons} />
+      {urgency === "emergency" && (
+        <a href="tel:911" className="mt-3 inline-flex h-12 w-full items-center justify-center rounded-2xl border-2 border-foreground text-sm font-semibold">
+          Call 911
+        </a>
+      )}
     </div>
   );
 }

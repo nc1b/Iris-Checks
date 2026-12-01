@@ -5,7 +5,7 @@ import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { FormError, errorText, goToDashboard } from "@/components/auth/auth-frame";
+import { FormError, errorText, goToDashboard, nextPath, withNext } from "@/components/auth/auth-frame";
 import { CodeField, Divider, EmailField, SubmitButton } from "@/components/auth/sign-in-form";
 import { GlassInputWrapper, GoogleIcon, PasswordInput } from "@/components/ui/sign-in";
 
@@ -23,7 +23,7 @@ export function SignUpForm() {
   const busy = fetchStatus === "fetching" || !isLoaded;
 
   useEffect(() => {
-    if (isLoaded && isSignedIn) router.replace("/dashboard");
+    if (isLoaded && isSignedIn) router.replace(nextPath());
   }, [isLoaded, isSignedIn, router]);
 
   const finish = async () => {
@@ -55,7 +55,7 @@ export function SignUpForm() {
   const onGoogle = async () => {
     setError(null);
     if (!agreed) return setError("Please confirm you're 13 or older and agree to the Terms and Privacy Policy first.");
-    const { error } = await signUp.sso({ strategy: "oauth_google", redirectUrl: "/dashboard", redirectCallbackUrl: "/sso-callback" });
+    const { error } = await signUp.sso({ strategy: "oauth_google", redirectUrl: nextPath(), redirectCallbackUrl: "/sso-callback" });
     if (error) setError(errorText(error));
   };
 
@@ -172,7 +172,7 @@ export function SignUpForm() {
 
       <p className="animate-element animate-delay-900 text-center text-sm text-muted-foreground">
         Already have an account?{" "}
-        <Link href="/sign-in" className="font-medium text-foreground underline-offset-4 hover:underline">
+        <Link href={withNext("/sign-in")} className="font-medium text-foreground underline-offset-4 hover:underline">
           Sign in
         </Link>
       </p>

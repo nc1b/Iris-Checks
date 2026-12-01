@@ -5,7 +5,7 @@ import { ArrowLeft, Loader2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { FormError, errorText, goToDashboard } from "@/components/auth/auth-frame";
+import { FormError, errorText, goToDashboard, nextPath, withNext } from "@/components/auth/auth-frame";
 import { GlassInputWrapper, GoogleIcon, PasswordInput } from "@/components/ui/sign-in";
 
 type Step = "password" | "device-code" | "reset-email" | "reset-code" | "reset-password";
@@ -22,7 +22,7 @@ export function SignInForm() {
   const busy = fetchStatus === "fetching" || !isLoaded;
 
   useEffect(() => {
-    if (isLoaded && isSignedIn) router.replace("/dashboard");
+    if (isLoaded && isSignedIn) router.replace(nextPath());
   }, [isLoaded, isSignedIn, router]);
 
   const finish = async () => {
@@ -89,7 +89,7 @@ export function SignInForm() {
 
   const onGoogle = async () => {
     setError(null);
-    const { error } = await signIn.sso({ strategy: "oauth_google", redirectUrl: "/dashboard", redirectCallbackUrl: "/sso-callback" });
+    const { error } = await signIn.sso({ strategy: "oauth_google", redirectUrl: nextPath(), redirectCallbackUrl: "/sso-callback" });
     if (error) setError(errorText(error));
   };
 
@@ -187,7 +187,7 @@ export function SignInForm() {
 
       <p className="animate-element animate-delay-900 text-center text-sm text-muted-foreground">
         New to Iris?{" "}
-        <Link href="/sign-up" className="font-medium text-foreground underline-offset-4 hover:underline">
+        <Link href={withNext("/sign-up")} className="font-medium text-foreground underline-offset-4 hover:underline">
           Create an account
         </Link>
       </p>

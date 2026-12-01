@@ -7,7 +7,7 @@ import { rateCataract } from "@/lib/scan-rating";
 const stim = EYE_PROTOCOL.stimuli[0];
 
 // A pupil that starts shrinking `lat` seconds after the flash, sampled at `fps` distinct camera frames.
-function recording({ fps = 30, lat = 0.25, amp = 0.3, onset = stim.onset, drop = (_t: number): boolean => false, repeat = 1 } = {}) {
+function recording({ fps = 30, lat = 0.25, amp = 0.3, onset = stim.onset, drop = (() => false) as (t: number) => boolean, repeat = 1 } = {}) {
   const samples: Sample[] = [];
   let frame = 0;
   for (let t = 0; t < EYE_PROTOCOL.duration; t += 1 / fps) {

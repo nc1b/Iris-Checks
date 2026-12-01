@@ -51,8 +51,21 @@ export function errorText(error: { message?: string; longMessage?: string } | nu
   return error.longMessage || error.message || "Something went wrong. Please try again.";
 }
 
+// Where to go after signing in: a ?next= path on this site under /dashboard (so a link can't send people
+// elsewhere), or the dashboard.
+export function nextPath(): string {
+  if (typeof window === "undefined") return "/dashboard";
+  const next = new URLSearchParams(window.location.search).get("next") ?? "";
+  return /^\/dashboard(\/[a-z0-9-]+)*$/.test(next) ? next : "/dashboard";
+}
+
+export function withNext(path: string): string {
+  const next = nextPath();
+  return next === "/dashboard" ? path : `${path}?next=${encodeURIComponent(next)}`;
+}
+
 export function goToDashboard(decorateUrl: (url: string) => string, push: (url: string) => void) {
-  const url = decorateUrl("/dashboard");
+  const url = decorateUrl(nextPath());
   if (url.startsWith("http")) window.location.href = url;
   else push(url);
 }
