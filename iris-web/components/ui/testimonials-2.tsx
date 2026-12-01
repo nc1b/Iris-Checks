@@ -28,7 +28,7 @@ const quotes = [
     role: "Writer and futurist",
     source: "Profiles of the Future",
     initials: "AC",
-    avatar: "/quotes/clarke.jpg",
+    avatar: "",
   },
 ];
 

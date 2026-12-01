@@ -163,7 +163,6 @@ export function SiteNav() {
                         <SectionLink
                             section="home"
                             onNavigate={() => goTo('home')}
-                            aria-label="Iris home"
                             className="flex shrink-0 items-center gap-2.5 rounded-xl py-1 pl-1 pr-2 transition-colors hover:bg-accent">
                             <span className="flex h-10 items-center">
                                 <Image src="/iris-logo.png" alt="" width={663} height={259} priority className="h-auto w-10 invert dark:invert-0" />
@@ -171,6 +170,7 @@ export function SiteNav() {
                             <span className="leading-tight">
                                 <span className="block text-[15px] font-semibold tracking-tight">Iris</span>
                                 <span className="block text-[11px] text-muted-foreground">Eye checks</span>
+                                <span className="sr-only">, home</span>
                             </span>
                         </SectionLink>
 

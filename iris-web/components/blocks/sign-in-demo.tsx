@@ -2,7 +2,7 @@ import { SignInPage, type Testimonial } from "@/components/ui/sign-in";
 
 const sampleTestimonials: Testimonial[] = [
   { avatarSrc: "/quotes/franklin.jpg", name: "Benjamin Franklin", handle: "Inventor, 1735", text: "An ounce of prevention is worth a pound of cure." },
-  { avatarSrc: "/quotes/clarke.jpg", name: "Arthur C. Clarke", handle: "Profiles of the Future", text: "Any sufficiently advanced technology is indistinguishable from magic." },
+  { initials: "AC", name: "Arthur C. Clarke", handle: "Profiles of the Future", text: "Any sufficiently advanced technology is indistinguishable from magic." },
 ];
 
 const SignInPageDemo = () => {

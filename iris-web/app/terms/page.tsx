@@ -12,7 +12,7 @@ export default function TermsPage() {
   return (
     <LegalPage
       title="Terms of Service"
-      updated="October 26, 2026"
+      updated="December 1, 2026"
       intro={
         <p>
           These terms are an agreement between you and the Iris team (&quot;we&quot;, &quot;us&quot;) about using the Iris website and its AI
@@ -38,6 +38,25 @@ export default function TermsPage() {
           ),
         },
         {
+          heading: "Who runs Iris",
+          body: (
+            <p>
+              Iris (irischecks.app) is a non-commercial student research project run by the students listed on our{" "}
+              <Link href="/team">Team page</Link>, based in Florida, USA. It isn&apos;t a company, a clinic or a healthcare provider, and it doesn&apos;t
+              sell anything. You can reach us at <a href="mailto:support@irischecks.app">support@irischecks.app</a>.
+            </p>
+          ),
+        },
+        {
+          heading: "Free to use: no payments or refunds",
+          body: (
+            <p>
+              Iris is free. We don&apos;t charge for anything, take payment details, or offer paid features, so there is nothing to refund. If that ever
+              changes, we&apos;ll publish the price and a refund policy here and ask you to agree before anything is charged.
+            </p>
+          ),
+        },
+        {
           heading: "Who can use Iris",
           body: (
             <p>
@@ -54,6 +73,20 @@ export default function TermsPage() {
               results are screening information only, not a diagnosis. A result of &quot;looks typical&quot; does not mean your eyes are healthy,
               so keep having regular eye exams. See our <Link href="/privacy">Privacy Policy</Link> for what each check collects.
             </p>
+          ),
+        },
+        {
+          heading: "Health and safety",
+          body: (
+            <ul>
+              <li>
+                <strong>Flashing light:</strong> the pupil test flashes the screen brightly, close to your eye. Don&apos;t use it if flashing lights have
+                ever caused you a seizure, migraine or fainting, or if your eye is painful or injured.
+              </li>
+              <li>Don&apos;t use the camera checks while driving, walking or doing anything that needs your attention.</li>
+              <li>Under 18s should use Iris with a parent or guardian.</li>
+              <li>For eye pain, sudden vision changes, an eye injury or a chemical in the eye, get medical help now instead of using Iris.</li>
+            </ul>
           ),
         },
         {
@@ -87,15 +120,57 @@ export default function TermsPage() {
         {
           heading: "Our content and credits",
           body: (
-            <p>
-              The Iris name, logo, text and design belong to the Iris team. You may share links to the site and quote small parts with credit, but
-              please don&apos;t copy the site or use our name or logo in a way that suggests we endorse you. Photos from Unsplash are used under the{" "}
-              <a href="https://unsplash.com/license" target="_blank" rel="noreferrer">
-                Unsplash License
-              </a>
-              . Research summaries link to the original published studies, which belong to their authors and publishers. Quotes are from public
-              figures and are credited to them.
-            </p>
+            <>
+              <p>
+                The Iris name, logo, text, design, screenshots and trailer belong to the Iris team. You may share links to the site and quote small
+                parts with credit, but please don&apos;t copy the site or use our name or logo in a way that suggests we endorse you.
+              </p>
+              <ul>
+                <li>
+                  Photos from Unsplash are used under the{" "}
+                  <a href="https://unsplash.com/license" target="_blank" rel="noreferrer">
+                    Unsplash License
+                  </a>
+                  .
+                </li>
+                <li>
+                  The vision simulations on the home page are courtesy of the{" "}
+                  <a href="https://www.nei.nih.gov/" target="_blank" rel="noreferrer">
+                    National Eye Institute, National Institutes of Health
+                  </a>
+                  .
+                </li>
+                <li>Portraits of Leonardo da Vinci and Benjamin Franklin are centuries-old works in the public domain.</li>
+                <li>Research summaries link to the original published studies, which belong to their authors and publishers.</li>
+              </ul>
+            </>
+          ),
+        },
+        {
+          heading: "Laws that apply to Iris",
+          body: (
+            <ul>
+              <li>
+                <strong>Medical devices:</strong> Iris has not been reviewed, cleared or approved by the U.S. Food and Drug Administration or any other
+                regulator. It is a research prototype for education, not a medical device, and must not be used to diagnose or treat anything.
+              </li>
+              <li>
+                <strong>Health information:</strong> Iris isn&apos;t a healthcare provider, so HIPAA doesn&apos;t cover it, but we treat your eye
+                measurements as sensitive health information. We only save them when you choose to, never sell them, and you can delete them at any time.
+                Our <Link href="/privacy">Privacy Policy</Link> explains your rights, including under state consumer health data laws such as
+                Washington&apos;s My Health My Data Act.
+              </li>
+              <li>
+                <strong>Children:</strong> accounts are for people 13 and older, in line with the Children&apos;s Online Privacy Protection Act (COPPA).
+              </li>
+              <li>
+                <strong>Accessibility:</strong> we work toward WCAG 2.2 AA; see our <Link href="/accessibility">accessibility statement</Link>.
+              </li>
+              <li>
+                <strong>Quotes and claims:</strong> quotes on the site are from public figures, credited to them, and are not reviews or endorsements of
+                Iris. Research numbers describe published studies of other systems, not Iris&apos;s own accuracy.
+              </li>
+            </ul>
           ),
         },
         {

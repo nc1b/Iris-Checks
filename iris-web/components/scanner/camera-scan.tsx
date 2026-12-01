@@ -3,7 +3,7 @@
 import { useAuth } from "@clerk/nextjs";
 import type { FaceLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
 import { createWithFallback, FACE_LANDMARKER_MODEL_URLS, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
-import { ArrowLeft, Camera, Check, CheckCircle2, CircleDashed, Hand, Loader2, RotateCcw, Save, Volume2, VolumeX, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Camera, Check, CheckCircle2, CircleDashed, Hand, Loader2, RotateCcw, Save, Volume2, VolumeX, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -472,11 +472,17 @@ export function CameraScan() {
     const at = (seconds: number, fn: () => void) => timersRef.current.push(window.setTimeout(fn, Math.max(0, start + seconds * 1000 - performance.now())));
     at(stim.onset, () => {
       setFlashNow(stim.color);
-      requestAnimationFrame((t) => (flashTimesRef.current.on = Math.max(0, (t - start) / 1000)));
+      requestAnimationFrame((t) => {
+        flashTimesRef.current.on = Math.max(0, (t - start) / 1000);
+        if (debug) console.info(`[iris] flash painted at ${flashTimesRef.current.on.toFixed(3)} s (asked for ${stim.onset} s), clock ${t.toFixed(1)} ms`);
+      });
     });
     at(stim.offset, () => {
       setFlashNow(null);
-      requestAnimationFrame((t) => (flashTimesRef.current.off = Math.max(0, (t - start) / 1000)));
+      requestAnimationFrame((t) => {
+        flashTimesRef.current.off = Math.max(0, (t - start) / 1000);
+        if (debug) console.info(`[iris] flash removed at ${flashTimesRef.current.off.toFixed(3)} s (asked for ${stim.offset} s), clock ${t.toFixed(1)} ms`);
+      });
     });
     at(EYE_PROTOCOL.duration, () => finishRef.current());
     stopWatchdog();
@@ -484,7 +490,7 @@ export function CameraScan() {
       if (phaseRef.current === "recording" && performance.now() - lastFrameAtRef.current > STALL_MS)
         interrupt(`The recording was interrupted, so let's do your ${eyeRef.current} eye again. Keep Iris open and hold still until it finishes.`);
     }, 200);
-  }, [interrupt, setFlashNow, stopWatchdog]);
+  }, [debug, interrupt, setFlashNow, stopWatchdog]);
 
   const startCountdown = useCallback(() => {
     if (phaseRef.current !== "align") return;
@@ -1346,6 +1352,14 @@ function Intro({
         </ul>
       </div>
 
+      <div role="note" className="mt-6 flex gap-3 rounded-2xl border-2 border-foreground p-4 text-sm">
+        <AlertTriangle aria-hidden className="mt-0.5 size-5 shrink-0" />
+        <p>
+          <strong>Flashing light.</strong> Don&apos;t use this test if flashing lights have ever caused you a seizure, migraine or fainting, or if your eye
+          is painful or injured.
+        </p>
+      </div>
+
       <label className="mt-6 flex items-start gap-3 text-sm">
         <input type="checkbox" checked={consent} onChange={(e) => onConsent(e.target.checked)} className="mt-0.5 size-4 accent-foreground" />
         <span className="text-muted-foreground">
@@ -1539,7 +1553,12 @@ function Results({
         </div>
       )}
 
-      <div className="mt-6 flex flex-col gap-2 sm:flex-row">
+      <p className="mt-6 text-xs text-muted-foreground">
+        Saving keeps these eye measurements, which are health information, in your account. Only you can see them, and you can delete them at any
+        time. No images are saved.
+      </p>
+
+      <div className="mt-3 flex flex-col gap-2 sm:flex-row">
         <button
           type="button"
           onClick={onSave}

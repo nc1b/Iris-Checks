@@ -113,7 +113,7 @@ export function HeroSection({ children }: { children?: React.ReactNode }) {
                                             <div className="md:pr-1.5 lg:pr-0">
                                                 <Button
                                                     asChild
-                                                    aria-label="Try the Iris prototype">
+                                                    aria-label="Try it: the Iris prototype">
                                                     <Link href="/scan">
                                                         <span className="hidden md:block">Try it</span>
                                                         <ArrowRight

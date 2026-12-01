@@ -22,7 +22,7 @@ const quotes = [
     quote: "Any sufficiently advanced technology is indistinguishable from magic.",
     name: "Arthur C. Clarke",
     role: "Science-fiction writer and futurist, Profiles of the Future",
-    image: "/quotes/clarke.jpg",
+    image: "",
   },
 ]
 

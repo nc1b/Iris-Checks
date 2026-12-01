@@ -273,7 +273,7 @@ function DashboardHeader() {
   return (
     <header className="sticky top-0 z-30 border-b bg-background/80 backdrop-blur-xl">
       <div className="mx-auto flex h-16 max-w-6xl items-center gap-3 px-4 sm:px-6">
-        <Link href="/" className="flex items-center gap-2.5 rounded-xl py-1 pr-2 transition-opacity hover:opacity-80" aria-label="Iris home">
+        <Link href="/" className="flex items-center gap-2.5 rounded-xl py-1 pr-2 transition-opacity hover:opacity-80" aria-label="Iris, home">
           <Image src="/iris-logo.png" alt="" width={663} height={259} className="h-auto w-9 invert dark:invert-0" />
           <span className="text-[15px] font-semibold tracking-tight">Iris</span>
         </Link>

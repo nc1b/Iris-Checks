@@ -8,7 +8,7 @@ import { AuthShell, type Testimonial } from "@/components/ui/sign-in";
 const quotes: Testimonial[] = [
   { avatarSrc: "/quotes/franklin.jpg", name: "Benjamin Franklin", handle: "Inventor, 1735", text: "An ounce of prevention is worth a pound of cure." },
   { avatarSrc: "/quotes/leonardo.jpg", name: "Leonardo da Vinci", handle: "Notebooks", text: "The eye, which is termed the window of the soul…" },
-  { avatarSrc: "/quotes/clarke.jpg", name: "Arthur C. Clarke", handle: "Profiles of the Future", text: "Any sufficiently advanced technology is indistinguishable from magic." },
+  { initials: "AC", name: "Arthur C. Clarke", handle: "Profiles of the Future", text: "Any sufficiently advanced technology is indistinguishable from magic." },
 ];
 
 const HERO = "https://images.unsplash.com/photo-1576176243977-7c62b6472a31?w=1600&q=80&auto=format&fit=crop";

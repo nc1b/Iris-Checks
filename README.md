@@ -52,7 +52,7 @@ Iris asks a simpler question: **how much can an ordinary phone tell us?** The ph
 |:-:|---|---|---|
 | 💧 | **Diabetic retinopathy** | Resting pupil size, and how far, how fast and how soon each pupil shrinks after a flash | Research question. Clinic pupillometer studies found differences in people with diabetes. |
 | 👁️ | **Glaucoma** | How strongly the pupils react when only the left eye is lit vs only the right (a phone version of the swinging flashlight test) | Known test, new device. Early phone pupillometry studies are small but promising. |
-| 🔍 | **Cataracts** | Whether the pupil looks hazy or grey instead of clear and dark | Best studied. Phone + AI studies matched eye doctors about 90% of the time. |
+| 🔍 | **Cataracts** | Whether the pupil looks hazy or grey instead of clear and dark | Best studied. Small phone + AI studies agreed with eye doctors in roughly 75–96% of cases, mostly with clip-on lenses or controlled light ([review](https://pmc.ncbi.nlm.nih.gov/articles/PMC8580365/)). Iris itself hasn't been tested this way yet. |
 
 Each check returns one of four plain-language results: **looks typical**, **borderline**, **see a doctor**, or **unclear** (when the recording wasn't good enough to judge).
 
@@ -207,7 +207,25 @@ Open http://localhost:3000. The camera needs a secure context, so test on a phon
 | `npm run build` | Production build |
 | `npm run start` | Serve the production build |
 | `npm run lint` | Run ESLint |
-| `npm test` | Unit tests for the scan, photo check and ratings |
+| `npm test` | Unit tests for the scan, photo check, uploads, saving and ratings |
+
+### Supported browsers
+
+Safari 16.4+ (iPhone), Chrome and Edge 111+, and Firefox 111+, the Next.js 16 baseline. The camera checks test for
+what they need before asking for the camera, and tell people using an older browser or an in-app browser (Instagram,
+TikTok and so on) how to open the page somewhere that works.
+
+### Database
+
+The dashboard needs the Supabase project named in `SUPABASE_URL`, with every file in
+`iris-web/supabase/migrations/` applied in order. `GET /api/health` reports whether the database can be reached. A
+daily Vercel Cron (`iris-web/vercel.json`) calls it, which keeps a free Supabase project from being paused after a week
+without activity. If the database is ever unreachable, the site says it's offline and keeps unsaved scans on the phone
+until it's back.
+
+### Before a release
+
+Work through [`docs/release-checklist.md`](docs/release-checklist.md) on real phones.
 
 ## Research and data
 
@@ -233,7 +251,9 @@ These are lab numbers on curated photos, not results from real phone users. Test
 - Camera frames and photos are processed **on your device**. The pupil scan never uploads video.
 - The eye photo check sends a single photo for AI review only when you ask for it, and it is not stored.
 - Your account holds your profile and the numbers from each scan, and you can delete any scan at any time.
-- Full details are in the [privacy policy](https://irischecks.app/privacy) and [terms](https://irischecks.app/terms).
+- No analytics, advertising or tracking cookies.
+- Full details are in the [privacy policy](https://irischecks.app/privacy), [cookie policy](https://irischecks.app/cookies),
+  [terms](https://irischecks.app/terms) and [accessibility statement](https://irischecks.app/accessibility).
 
 ---
 
