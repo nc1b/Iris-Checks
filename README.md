@@ -197,6 +197,8 @@ Then start the dev server:
 npm run dev
 ```
 
+`npm run dev` and `npm run build` first copy MediaPipe's WebAssembly runtime from `node_modules` into `public/mediapipe/`, so it always matches the installed MediaPipe version.
+
 Open http://localhost:3000. The camera needs a secure context, so test on a phone through an HTTPS tunnel or a Vercel preview deployment.
 
 | Script | What it does |
@@ -205,6 +207,7 @@ Open http://localhost:3000. The camera needs a secure context, so test on a phon
 | `npm run build` | Production build |
 | `npm run start` | Serve the production build |
 | `npm run lint` | Run ESLint |
+| `npm test` | Unit tests for the scan, photo check and ratings |
 
 ## Research and data
 

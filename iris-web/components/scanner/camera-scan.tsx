@@ -2,6 +2,7 @@
 
 import { useAuth } from "@clerk/nextjs";
 import type { FaceLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
+import { FACE_LANDMARKER_MODEL_URL, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
 import { ArrowLeft, Camera, Check, CircleDashed, Hand, Loader2, RotateCcw, Save, Volume2, VolumeX, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -52,9 +53,6 @@ import { EyeTracker, readEye, type EyeReading, type FaceEye, type FrameSource } 
 import { cn } from "@/lib/utils";
 import { PhotoMatch, type PhotoState } from "./photo-match";
 
-const MEDIAPIPE_VERSION = "1.1.1";
-const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`;
-const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
 const MANUAL_START_MS = 6000;
 const TRACK_WINDOW = 30;
@@ -516,9 +514,9 @@ export function CameraScan() {
       );
       if (!landmarkerRef.current) {
         const vision = await import("@mediapipe/tasks-vision");
-        const fileset = await vision.FilesetResolver.forVisionTasks(WASM_URL);
+        const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
         const make = (delegate: "GPU" | "CPU") =>
-          vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: MODEL_URL, delegate }, runningMode: "VIDEO", numFaces: 1 });
+          vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: FACE_LANDMARKER_MODEL_URL, delegate }, runningMode: "VIDEO", numFaces: 1 });
         landmarkerRef.current = await make("GPU").catch(() => make("CPU"));
       }
       const stream = await streamPromise;

@@ -1,4 +1,5 @@
 import type { FaceLandmarker } from "@mediapipe/tasks-vision";
+import { FACE_LANDMARKER_MODEL_URL, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
 import { findGlint, measureHaze, PRECISION_CROP } from "@/lib/camera-scan";
 import { enhanceEyePhoto } from "@/lib/eye-enhance";
 import type { IrisGuess } from "@/lib/eye-search";
@@ -9,9 +10,6 @@ import { CROP_SPAN, eyeAspectRatio, LANDMARKS, measurePupil } from "@/lib/pupil"
 import { fitEye, irisEdges, whiteIsBounded } from "@/lib/pupil-fit";
 import { IRIS_DIAMETER_MM } from "@/lib/reference";
 
-const MEDIAPIPE_VERSION = "1.1.1";
-const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`;
-const FACE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
 let facePromise: Promise<FaceLandmarker> | null = null;
 let faceReady: FaceLandmarker | null = null;
@@ -19,10 +17,10 @@ let faceReady: FaceLandmarker | null = null;
 export function loadFaceModel() {
   facePromise ??= (async () => {
     const vision = await import("@mediapipe/tasks-vision");
-    const fileset = await vision.FilesetResolver.forVisionTasks(WASM_URL);
+    const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
     const make = (delegate: "GPU" | "CPU") =>
       vision.FaceLandmarker.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: FACE_MODEL_URL, delegate },
+        baseOptions: { modelAssetPath: FACE_LANDMARKER_MODEL_URL, delegate },
         runningMode: "IMAGE",
         numFaces: 1,
       });
