@@ -63,8 +63,10 @@ const PING_EMBEDDING = `[${Array(1280).fill("0.01").join(",")}]`;
 export const db = {
   dashboard: (userId: string) => rpc<Dashboard>("iris_dashboard", { p_user: userId }),
   updateProfile: (userId: string, profile: Partial<Profile>) => rpc<Profile>("iris_update_profile", { p_user: userId, p_profile: profile }),
-  addScan: (userId: string, scan: Omit<Scan, "id" | "created_at">) => rpc<Scan>("iris_add_scan", { p_user: userId, p_scan: scan }),
+  addScan: (userId: string, scan: Omit<Scan, "id" | "created_at"> & { submission_id?: string }) => rpc<Scan>("iris_add_scan", { p_user: userId, p_scan: scan }),
   deleteScan: (userId: string, scanId: string) => rpc<boolean>("iris_delete_scan", { p_user: userId, p_scan_id: scanId }),
+  updateScan: (userId: string, scanId: string, scan: Partial<Omit<Scan, "id" | "created_at">>) =>
+    rpc<Scan | null>("iris_update_scan", { p_user: userId, p_scan_id: scanId, p_scan: scan }),
   deleteMyData: (userId: string) => rpc<boolean>("iris_delete_my_data", { p_user: userId }),
   matchEye: (embedding: string, k: number) => rpc<{ label: string; similarity: number }[]>("iris_match_eye", { p_embedding: embedding, p_k: k }),
   ping: async () => {
@@ -85,6 +87,8 @@ export function errorResponse(e: unknown) {
     }
     if (e.code === "54000") return Response.json({ error: "Too many scans in the last hour. Please try again later." }, { status: 429 });
     if (e.code === "22023" || e.code === "23514") return Response.json({ error: "Some of that information isn't valid." }, { status: 400 });
+    // A database function the code expects hasn't been added yet (a migration not applied).
+    if (e.code === "PGRST202") return Response.json({ error: "That isn't available yet.", code: "not_available" }, { status: 501 });
   }
   console.error("dashboard api error", e instanceof Error ? e.message : e);
   return Response.json({ error: "Something went wrong. Please try again." }, { status: 500 });

@@ -55,6 +55,16 @@ import { PhotoMatch, type PhotoState } from "./photo-match";
 
 
 const MANUAL_START_MS = 6000;
+const SAVE_TIMEOUT_MS = 20_000;
+
+function newSubmissionId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
 // No new camera frame for this long while recording means the phone paused us (a call, the screen locking, the
 // app in the background, or the camera muted); that eye is recorded again rather than analysed with a hole in it.
 const STALL_MS = 600;
@@ -137,6 +147,9 @@ export function CameraScan() {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [queued, setQueued] = useState(false);
+  // The saved scan, once saved. A photo match still running at that point is added to this same scan when it ends.
+  const [saved, setSaved] = useState<{ id: string; match: "pending" | "added" | "failed" | "none" } | null>(null);
+  const submissionRef = useRef<string>("");
   const [voice, setVoice] = useState(true);
   const [photo, setPhoto] = useState<PhotoState>({ status: "none" });
   const [startup, setStartup] = useState<Startup>(STARTUP_IDLE);
@@ -408,6 +421,8 @@ export function CameraScan() {
       return;
     }
     stopCamera();
+    submissionRef.current = newSubmissionId();
+    setSaved(null);
     setResult(combineEyes(recordingsRef.current));
     void runPhotoMatch();
     phaseRef.current = "results";
@@ -887,11 +902,14 @@ export function CameraScan() {
     setPhase("intro");
   };
 
+  // Saving doesn't wait for the optional photo match. Each result has one submission id, so sending it again after
+  // a dropped connection returns the same saved scan instead of a second copy.
   const save = async () => {
-    if (!result) return;
+    if (!result || saved) return;
     setSaving(true);
     setSaveError(null);
-    const body = { source: "camera", metrics: { ...result.metrics, ...photoMetrics(photo) } };
+    const matched = photo.status === "done";
+    const body = { source: "camera", metrics: { ...result.metrics, ...(matched ? photoMetrics(photo) : {}) }, submissionId: submissionRef.current };
     const keep = () => {
       if (!queueScan(body)) return false;
       setQueued(true);
@@ -899,28 +917,70 @@ export function CameraScan() {
       setSaveError("Iris's database is offline right now, so this scan is kept on this phone. It will be added to your dashboard automatically next time you open it.");
       return true;
     };
-    try {
+    const send = async () => {
       const token = await getToken();
-      let res: Response;
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), SAVE_TIMEOUT_MS);
       try {
-        res = await fetch("/api/scans", {
+        return await fetch("/api/scans", {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
           body: JSON.stringify(body),
+          signal: controller.signal,
         });
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
+    try {
+      let res: Response;
+      try {
+        res = await send();
       } catch {
-        if (keep()) return;
-        throw new Error("No connection. Check your internet and try again.");
+        // No reply (signal dropped or timed out). The server may have saved it; the same id makes trying again safe.
+        try {
+          res = await send();
+        } catch {
+          if (keep()) return;
+          throw new Error("No connection. Check your internet and tap Save again; it won't be saved twice.");
+        }
       }
       const json = (await res.json().catch(() => ({}))) as Partial<Scan> & { error?: string; code?: string };
       if (res.status === 503 && json.code === "db_unreachable" && keep()) return;
-      if (!res.ok) throw new Error(json.error || "The scan couldn't be saved.");
+      if (!res.ok || !json.id) throw new Error(json.error || "The scan couldn't be saved.");
+      if (photo.status === "loading") {
+        setSaved({ id: json.id, match: "pending" });
+        setSaving(false);
+        return;
+      }
       router.push("/dashboard");
     } catch (e) {
       setSaveError(e instanceof Error ? e.message : "The scan couldn't be saved.");
       setSaving(false);
     }
   };
+
+  // The photo match finished after the scan was saved: add it to that same scan.
+  useEffect(() => {
+    if (!saved || saved.match !== "pending" || !result || photo.status !== "done") return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const token = await getToken();
+        const res = await fetch(`/api/scans/${saved.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: JSON.stringify({ metrics: { ...result.metrics, ...photoMetrics(photo) } }),
+        });
+        if (!cancelled) setSaved({ ...saved, match: res.ok ? "added" : "failed" });
+      } catch {
+        if (!cancelled) setSaved({ ...saved, match: "failed" });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [getToken, photo, result, saved]);
 
   const cameraOn = phase === "align" || phase === "countdown" || phase === "recording";
   const other = OTHER_EYE[eye];
@@ -943,7 +1003,7 @@ export function CameraScan() {
       ) : null}
 
       {phase === "results" && result ? (
-        <Results result={result} photo={photo} saving={saving || photo.status === "loading"} saveError={saveError} queued={queued} onSave={save} onRetake={() => void openCamera()} onRetakeEye={(e) => void openCamera(e)} />
+        <Results result={result} photo={photo} saving={saving} saved={saved && saved.match === "pending" && photo.status === "error" ? { ...saved, match: "none" } : saved} saveError={saveError} queued={queued} onSave={save} onRetake={() => void openCamera()} onRetakeEye={(e) => void openCamera(e)} />
       ) : null}
 
       {cameraOn && (
@@ -1322,6 +1382,7 @@ function Results({
   result,
   photo,
   saving,
+  saved,
   saveError,
   queued,
   onSave,
@@ -1331,6 +1392,7 @@ function Results({
   result: CameraScanResult;
   photo: PhotoState;
   saving: boolean;
+  saved: { id: string; match: "pending" | "added" | "failed" | "none" } | null;
   saveError: string | null;
   queued: boolean;
   onSave: () => void;
@@ -1429,15 +1491,32 @@ function Results({
           {saveError}
         </p>
       )}
+      {saved && (
+        <div role="status" className="mt-4 rounded-2xl border px-4 py-3 text-sm">
+          <p className="font-medium">Saved to your dashboard.</p>
+          <p className="mt-1 text-muted-foreground">
+            {saved.match === "pending"
+              ? "The photo match is still running. It will be added to this scan when it finishes."
+              : saved.match === "added"
+                ? "The photo match has been added to this scan."
+                : saved.match === "failed"
+                  ? "The photo match couldn't be added to the saved scan. It's still shown here."
+                  : "The photo match didn't finish, so it isn't part of this scan."}
+          </p>
+          <Link href="/dashboard" className="mt-3 inline-flex h-12 w-full items-center justify-center rounded-2xl bg-foreground text-sm font-semibold text-background">
+            Go to my dashboard
+          </Link>
+        </div>
+      )}
 
       <div className="mt-6 flex flex-col gap-2 sm:flex-row">
         <button
           type="button"
           onClick={onSave}
-          disabled={saving || queued}
+          disabled={saving || queued || !!saved}
           className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-foreground sm:flex-1 text-sm font-semibold text-background transition-opacity hover:opacity-90 disabled:opacity-60"
         >
-          {saving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />} {queued ? "Kept on this phone" : "Save to my dashboard"}
+          {saving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />} {saved ? "Saved" : queued ? "Kept on this phone" : photo.status === "loading" ? "Save now (photo match still running)" : "Save to my dashboard"}
         </button>
         <button type="button" onClick={onRetake} className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl border sm:flex-1 text-sm font-medium hover:bg-accent">
           <RotateCcw className="size-4" /> Scan again
