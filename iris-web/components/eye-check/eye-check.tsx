@@ -4,7 +4,9 @@ import { useAuth } from "@clerk/nextjs";
 import { AlertTriangle, ArrowLeft, Camera, Check, ChevronDown, Info, Loader2, RotateCcw, Smartphone, Users } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { SupportNotice } from "@/components/scanner/support-notice";
+import { cameraSupportServer, cameraSupportSnapshot, noSubscribe } from "@/lib/browser-support";
 import { PhotoMatch } from "@/components/scanner/photo-match";
 import type { CapturedPhoto } from "@/lib/eye-capture";
 import { photoParts, postForm, type UploadProgress } from "@/lib/eye-upload";
@@ -634,6 +636,9 @@ function CameraChoice({
 }) {
   // The result needs an account, so sign-in comes before the photo. The answers are kept through sign-in.
   const blocked = !signedIn || (needsEye && !photoEye);
+  const support = useSyncExternalStore(noSubscribe, cameraSupportSnapshot, cameraSupportServer);
+  // The live camera needs a capable browser; the phone's own camera app (file picker) works almost everywhere.
+  const liveBlocked = blocked || (!support.ok && support.reason !== "in_app");
   return (
     <section className="mt-6">
       {!signedIn && (
@@ -680,9 +685,10 @@ function CameraChoice({
           {error}
         </p>
       )}
+      {!support.ok && <SupportNotice support={support} />}
       <button
         type="button"
-        disabled={blocked}
+        disabled={liveBlocked}
         onClick={() => onPick("environment")}
         className="mt-3 w-full rounded-2xl border-2 border-foreground p-4 text-left transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
       >
@@ -700,7 +706,7 @@ function CameraChoice({
       </button>
       <button
         type="button"
-        disabled={blocked}
+        disabled={liveBlocked}
         onClick={() => onPick("user")}
         className="mt-3 w-full rounded-2xl border p-4 text-left transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
       >

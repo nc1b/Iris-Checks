@@ -125,6 +125,7 @@ export function EyeCamera({
   const [screenLight, setScreenLight] = useState(false);
   const screenLightAuto = useRef(false);
   const [appliedFacing, setAppliedFacing] = useState<Facing | null>(null);
+  const [viewSize, setViewSize] = useState<{ w: number; h: number } | null>(null);
   const [previewReady, setPreviewReady] = useState(false);
   const [previewStalled, setPreviewStalled] = useState(false);
   const [focusFar, setFocusFar] = useState<number | null>(null);
@@ -233,6 +234,21 @@ export function EyeCamera({
       window.clearTimeout(timer);
     };
   }, [stream]);
+
+  // The oval is drawn from the same rectangle the photo is cropped to (guideRect), which also keeps it inside short
+  // landscape screens. Turning the phone drops any frame picked before, since its crop no longer matches.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const ro = new ResizeObserver(() => {
+      setViewSize({ w: view.clientWidth, h: view.clientHeight });
+      best.current = null;
+      goodTicks.current = 0;
+      eyeRef.current = null;
+    });
+    ro.observe(view);
+    return () => ro.disconnect();
+  }, []);
 
   const tapToStart = () => {
     videoRef.current?.play().catch(() => {});
@@ -511,7 +527,7 @@ export function EyeCamera({
   const lightOn = screenLight && mirrored;
 
   return (
-    <div className="fixed inset-0 z-[60] flex flex-col bg-black text-white">
+    <div className="fixed inset-0 z-[60] flex flex-col bg-black text-white [@media(orientation:landscape)_and_(max-height:520px)]:flex-row">
       <div ref={viewRef} className="relative flex-1 overflow-hidden" onPointerUp={tapToFocus} data-testid="camera-view">
         <video
           ref={videoRef}
@@ -545,7 +561,14 @@ export function EyeCamera({
             hint.good ? "border-white" : "border-white/50",
             lightOn && (hint.good ? "border-black" : "border-black/40"),
           )}
-          style={{ width: `${GUIDE.width * 100}%`, aspectRatio: `${1 / GUIDE.aspect}`, top: `${GUIDE.centerY * 100}%` }}
+          style={
+            viewSize
+              ? (() => {
+                  const g = guideRect(viewSize.w, viewSize.h);
+                  return { left: g.x + g.w / 2, top: g.y + g.h / 2, width: g.w, height: g.h };
+                })()
+              : { width: `${GUIDE.width * 100}%`, aspectRatio: `${1 / GUIDE.aspect}`, top: `${GUIDE.centerY * 100}%` }
+          }
         />
 
         {focusAt && (
@@ -556,11 +579,12 @@ export function EyeCamera({
           />
         )}
 
-        <div className="absolute inset-x-0 top-0 flex items-start justify-between gap-2 p-4" onPointerUp={(e) => e.stopPropagation()}>
+        <div className="@container absolute inset-x-0 top-0 z-20 flex flex-wrap items-start justify-between gap-2 p-4 pt-[max(1rem,env(safe-area-inset-top))]" onPointerUp={(e) => e.stopPropagation()}>
           <button type="button" onClick={onClose} aria-label="Close camera" className="flex size-12 shrink-0 items-center justify-center rounded-full bg-black/50 backdrop-blur">
             <X className="size-6" />
           </button>
-          <div className="rounded-2xl bg-black/50 px-3 py-2 text-center text-xs backdrop-blur">
+          {/* With large text there isn't room beside the buttons, so the label takes its own row below them. */}
+          <div className="order-none min-w-0 flex-1 rounded-2xl bg-black/50 px-3 py-2 text-center text-xs backdrop-blur @max-[22rem]:order-last @max-[22rem]:basis-full [@media(max-height:520px)]:[&>p+p]:hidden">
             <p className="font-medium">Fit the {eyeLabel} inside the oval</p>
             <p className="text-white/70">
               {(appliedFacing ?? facing) === "environment" ? "Rear camera · 10–15 cm away" : "Front camera · less detail"}
@@ -609,7 +633,11 @@ export function EyeCamera({
         )}
       </div>
 
-      <div className="space-y-3 px-4 pb-6 pt-3" style={{ paddingBottom: "max(1.5rem, env(safe-area-inset-bottom))" }}>
+      {/* Capped so the camera view keeps its room with large text; beside the view on short landscape screens. */}
+      <div
+        className="max-h-[45dvh] shrink-0 space-y-3 overflow-y-auto px-4 pb-6 pt-3 [@media(orientation:landscape)_and_(max-height:520px)]:max-h-none [@media(orientation:landscape)_and_(max-height:520px)]:w-[44%]"
+        style={{ paddingBottom: "max(1.5rem, env(safe-area-inset-bottom))" }}
+      >
         <div className="grid grid-cols-2 gap-2 text-xs" aria-live="polite">
           <Chip ok={live ? !live.issues.some((i) => i === "too_dark" || i === "too_bright" || i === "glare") : null}>{hint.light}</Chip>
           <Chip ok={live ? !live.issues.includes("blur") : null}>{hint.sharp}</Chip>

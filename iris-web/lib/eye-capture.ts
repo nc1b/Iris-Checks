@@ -144,7 +144,8 @@ export async function photoFromFile(file: File): Promise<CapturedPhoto> {
   if (!/^image\//.test(file.type) && !/\.(heic|heif|jpe?g|png|webp)$/i.test(file.name)) throw new Error("That file isn't a photo.");
   let bitmap: ImageBitmap;
   try {
-    bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+    // Older Safari rejects the orientation option; current browsers apply the photo's rotation by default anyway.
+    bitmap = await createImageBitmap(file, { imageOrientation: "from-image" }).catch(() => createImageBitmap(file));
   } catch {
     if (/heic|heif/i.test(file.type) || /\.hei[cf]$/i.test(file.name))
       throw new Error("This browser can't open HEIC photos. On iPhone, open this page in Safari, or set Settings > Camera > Formats to Most Compatible, then try again.");

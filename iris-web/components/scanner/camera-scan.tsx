@@ -6,7 +6,9 @@ import { createWithFallback, FACE_LANDMARKER_MODEL_URLS, MEDIAPIPE_WASM_URL } fr
 import { ArrowLeft, Camera, Check, CheckCircle2, CircleDashed, Hand, Loader2, RotateCcw, Save, Volume2, VolumeX, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { cameraSupportServer, cameraSupportSnapshot, noSubscribe, type CameraSupport } from "@/lib/browser-support";
+import { SupportNotice } from "./support-notice";
 import { CHECK_VIEWS, overallSummary, StatusBadge, statusMeaning, usualRange } from "@/components/dashboard/status";
 import type { StimulusColor } from "@/lib/analysis";
 import {
@@ -136,6 +138,7 @@ export function CameraScan() {
   const [phase, setPhase] = useState<Phase>("intro");
   const [eye, setEye] = useState<PersonEye>("right");
   const [consent, setConsent] = useState(false);
+  const support = useSyncExternalStore(noSubscribe, cameraSupportSnapshot, cameraSupportServer);
   const [error, setError] = useState<string | null>(null);
   const [waitingForCamera, setWaitingForCamera] = useState(false);
   const [align, setAlign] = useState<Align>(EMPTY_ALIGN);
@@ -867,6 +870,22 @@ export function CameraScan() {
     return () => window.clearTimeout(timer);
   }, [phase, requestWakeLock, scheduleFrame, stopCamera]);
 
+  // The scan is laid out for a phone held upright (the ring, the flash band and the eye placement). Turned sideways
+  // it asks to be turned back, and a recording in progress is redone for that eye.
+  const sideways = useSyncExternalStore(
+    (cb) => {
+      const mq = window.matchMedia("(orientation: landscape) and (max-height: 520px)");
+      mq.addEventListener("change", cb);
+      return () => mq.removeEventListener("change", cb);
+    },
+    () => window.matchMedia("(orientation: landscape) and (max-height: 520px)").matches,
+    () => false,
+  );
+  useEffect(() => {
+    if (sideways && (phaseRef.current === "recording" || phaseRef.current === "countdown"))
+      interrupt(`The phone was turned, so let's do your ${eyeRef.current} eye again. Hold it upright.`);
+  }, [sideways, interrupt]);
+
   // Calls, the screen locking and switching apps pause the page. A recording in progress is redone for that eye,
   // and the screen wake lock (released by the browser when hidden) is taken again on return.
   useEffect(() => {
@@ -998,6 +1017,7 @@ export function CameraScan() {
           waitingForCamera={waitingForCamera}
           error={error}
           notice={notice}
+          support={support}
         />
       ) : null}
 
@@ -1094,6 +1114,13 @@ export function CameraScan() {
                 </button>
               )}
             </BottomSheet>
+          )}
+
+          {sideways && (
+            <div role="alert" className="absolute inset-0 z-[65] flex flex-col items-center justify-center gap-3 bg-black/90 p-8 text-center">
+              <RotateCcw className="size-8" aria-hidden />
+              <p className="max-w-xs text-sm">Turn your phone upright to scan. The ring and the flash are set up for a phone held upright.</p>
+            </div>
           )}
 
           {(phase === "countdown" || phase === "recording") && (
@@ -1244,7 +1271,7 @@ function Chip({ ok, label }: { ok: boolean; label: string }) {
 
 function BottomSheet({ eyebrow, title, body, icon, children }: { eyebrow: string; title: string; body: string; icon?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <div className="absolute inset-x-3 bottom-3 rounded-3xl border border-white/10 bg-black/60 p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] backdrop-blur-xl [@media(max-height:700px)]:p-3">
+    <div className="absolute inset-x-3 bottom-3 max-h-[62dvh] overflow-y-auto rounded-3xl border border-white/10 bg-black/60 p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] backdrop-blur-xl [@media(max-height:700px)]:p-3">
       <p className="text-[11px] font-medium uppercase tracking-widest text-white/60">{eyebrow}</p>
       <h2 className="mt-1 flex items-center gap-2 text-xl font-semibold">
         {icon}
@@ -1266,7 +1293,9 @@ function Intro({
   waitingForCamera,
   error,
   notice,
+  support,
 }: {
+  support: CameraSupport;
   consent: boolean;
   onConsent: (v: boolean) => void;
   onStart: () => void;
@@ -1331,6 +1360,8 @@ function Intro({
         </p>
       )}
 
+      {!support.ok && <SupportNotice support={support} />}
+
       {loading ? (
         <div className="mt-6 rounded-2xl border p-4" role="status" aria-live="polite">
           <ul className="space-y-2 text-sm">
@@ -1348,11 +1379,11 @@ function Intro({
       ) : (
         <button
           type="button"
-          disabled={!consent}
+          disabled={!consent || (!support.ok && support.reason !== "in_app")}
           onClick={onStart}
           className="mt-6 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-foreground text-sm font-semibold text-background transition-opacity hover:opacity-90 disabled:opacity-40"
         >
-          <Camera className="size-4" /> {error ? "Try again" : "Open camera"}
+          <Camera className="size-4" /> {error ? "Try again" : !support.ok ? "Try anyway" : "Open camera"}
         </button>
       )}
     </main>
