@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FaceLandmarker } from "@mediapipe/tasks-vision";
-import { createWithFallback, FACE_LANDMARKER_MODEL_URLS, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
+import { createWithFallback, FACE_LANDMARKER_MODEL_URLS } from "@/lib/mediapipe";
 import { Camera, CheckCircle2, CircleDashed, Eye, FlaskConical, Lightbulb, Loader2, PlayCircle, Sun } from "lucide-react";
 import { analyse, PROTOCOLS, type Analysis, type Protocol, type Sample, type StimulusColor } from "@/lib/analysis";
 import { CROP_SIZE, CROP_SPAN, eyeAspectRatio, LANDMARKS, measurePupil } from "@/lib/pupil";
@@ -207,10 +207,8 @@ export default function Scanner() {
     setLoadingModel(true);
     try {
       if (!landmarkerRef.current) {
-        const vision = await import("@mediapipe/tasks-vision");
-        const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
         landmarkerRef.current = (
-          await createWithFallback(FACE_LANDMARKER_MODEL_URLS, (url, delegate) =>
+          await createWithFallback(FACE_LANDMARKER_MODEL_URLS, (vision, fileset, url, delegate) =>
             vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: url, delegate }, runningMode: "VIDEO", numFaces: 1 }),
           )
         ).model;
