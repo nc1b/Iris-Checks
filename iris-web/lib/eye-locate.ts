@@ -1,5 +1,5 @@
 import type { FaceLandmarker } from "@mediapipe/tasks-vision";
-import { FACE_LANDMARKER_MODEL_URL, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
+import { createWithFallback, FACE_LANDMARKER_MODEL_URLS, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
 import { findGlint, measureHaze, PRECISION_CROP } from "@/lib/camera-scan";
 import { enhanceEyePhoto } from "@/lib/eye-enhance";
 import type { IrisGuess } from "@/lib/eye-search";
@@ -18,13 +18,13 @@ export function loadFaceModel() {
   facePromise ??= (async () => {
     const vision = await import("@mediapipe/tasks-vision");
     const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-    const make = (delegate: "GPU" | "CPU") =>
+    const { model } = await createWithFallback(FACE_LANDMARKER_MODEL_URLS, (url, delegate) =>
       vision.FaceLandmarker.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: FACE_LANDMARKER_MODEL_URL, delegate },
+        baseOptions: { modelAssetPath: url, delegate },
         runningMode: "IMAGE",
         numFaces: 1,
-      });
-    const model = await make("GPU").catch(() => make("CPU"));
+      }),
+    );
     faceReady = model;
     return model;
   })().catch((e) => {
@@ -284,11 +284,7 @@ export function measureEye(source: Source, opts: FindOptions = {}): EyeMeasure |
   };
 }
 
-export const MEASURE_BANDS = {
-  pupilMm: { min: 1.5, max: 9 },
-  darkness: { clear: 25, hazy: 40 },
-  redness: { low: 0.15, high: 0.3 },
-};
+export { MEASURE_BANDS } from "./measure-bands";
 
 export function eyeSquare(source: Source, iris: IrisGuess, size = 96) {
   const side = iris.r * 5.6;

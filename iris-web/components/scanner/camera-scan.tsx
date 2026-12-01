@@ -2,7 +2,7 @@
 
 import { useAuth } from "@clerk/nextjs";
 import type { FaceLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
-import { FACE_LANDMARKER_MODEL_URL, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
+import { createWithFallback, FACE_LANDMARKER_MODEL_URLS, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
 import { ArrowLeft, Camera, Check, CheckCircle2, CircleDashed, Hand, Loader2, RotateCcw, Save, Volume2, VolumeX, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -534,11 +534,11 @@ export function CameraScan() {
           try {
             const vision = await import("@mediapipe/tasks-vision");
             const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-            landmarkerRef.current = await vision.FaceLandmarker.createFromOptions(fileset, {
-              baseOptions: { modelAssetPath: FACE_LANDMARKER_MODEL_URL, delegate: "CPU" },
-              runningMode: "VIDEO",
-              numFaces: 1,
-            });
+            landmarkerRef.current = (
+              await createWithFallback(FACE_LANDMARKER_MODEL_URLS.slice(), (url) =>
+                vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: url, delegate: "CPU" }, runningMode: "VIDEO", numFaces: 1 }),
+              )
+            ).model;
             delegateRef.current = "CPU";
             scheduleFrame();
           } catch (err) {
@@ -708,12 +708,11 @@ export function CameraScan() {
     if (landmarkerRef.current) return;
     const vision = await import("@mediapipe/tasks-vision");
     const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-    const make = (delegate: "GPU" | "CPU") =>
-      vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: FACE_LANDMARKER_MODEL_URL, delegate }, runningMode: "VIDEO", numFaces: 1 });
-    landmarkerRef.current = await make("GPU").then(
-      (l) => ((delegateRef.current = "GPU"), l),
-      () => make("CPU").then((l) => ((delegateRef.current = "CPU"), l)),
+    const { model, delegate } = await createWithFallback(FACE_LANDMARKER_MODEL_URLS, (url, d) =>
+      vision.FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: url, delegate: d }, runningMode: "VIDEO", numFaces: 1 }),
     );
+    delegateRef.current = delegate;
+    landmarkerRef.current = model;
   }, []);
 
   // `only` re-records one eye and keeps the other eye's recording.

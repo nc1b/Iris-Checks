@@ -17,7 +17,9 @@ export function TrailerSection() {
     const frameRef = useRef<HTMLDivElement>(null)
     const videoRef = useRef<HTMLVideoElement>(null)
     const glowRef = useRef<HTMLCanvasElement>(null)
-    const [setup, setSetup] = useState<{ src: string; autoplay: boolean } | null>(null)
+    // On phones and with Data Saver on, only the poster loads; the video loads when someone taps play.
+    const [setup, setSetup] = useState<{ src: string; autoplay: boolean; tapToPlay: boolean } | null>(null)
+    const [tapped, setTapped] = useState(false)
     const [playing, setPlaying] = useState(false)
     const [muted, setMuted] = useState(true)
     const [current, setCurrent] = useState(0)
@@ -34,7 +36,7 @@ export function TrailerSection() {
                 const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
                 const saveData = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData === true
                 const small = window.matchMedia('(max-width: 768px)').matches || saveData
-                setSetup({ src: small ? SOURCES.small : SOURCES.full, autoplay: !reduced && !saveData })
+                setSetup({ src: small ? SOURCES.small : SOURCES.full, autoplay: !small && !reduced && !saveData, tapToPlay: small })
                 io.disconnect()
             },
             { rootMargin: '400px 0px' },
@@ -74,7 +76,11 @@ export function TrailerSection() {
 
     const togglePlay = useCallback(() => {
         const video = videoRef.current
-        if (!video) return
+        if (!video) {
+            userPaused.current = false
+            setTapped(true)
+            return
+        }
         if (video.paused) {
             userPaused.current = false
             video.play().catch(() => {})
@@ -138,7 +144,7 @@ export function TrailerSection() {
                         ref={frameRef}
                         className="group relative overflow-hidden rounded-[1.75rem] border border-white/10 bg-black shadow-2xl shadow-black/20 ring-1 dark:shadow-black/40 ring-black/5 dark:ring-white/5"
                     >
-                        {setup ? (
+                        {setup && (!setup.tapToPlay || tapped) ? (
                             <HLSVideoPlayer
                                 ref={videoRef}
                                 src={setup.src}
@@ -148,7 +154,7 @@ export function TrailerSection() {
                                 muted
                                 loop
                                 playsInline
-                                preload="auto"
+                                preload={setup.tapToPlay ? "metadata" : "auto"}
                                 aria-label="Iris trailer, 30 seconds"
                                 className="block h-auto w-full"
                                 onPlay={() => setPlaying(true)}
@@ -160,7 +166,7 @@ export function TrailerSection() {
                                 onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
                                 onVolumeChange={(e) => setMuted(e.currentTarget.muted)}
                                 onReady={() => {
-                                    if (setup.autoplay && visible.current && !userPaused.current) videoRef.current?.play().catch(() => {})
+                                    if ((setup.autoplay || tapped) && visible.current && !userPaused.current) videoRef.current?.play().catch(() => {})
                                 }}
                             />
                         ) : (

@@ -2,10 +2,11 @@
 
 import { useAuth } from "@clerk/nextjs";
 import { AlertTriangle, ArrowLeft, Camera, Check, ChevronDown, Info, Loader2, RotateCcw, Smartphone, Users } from "lucide-react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PhotoMatch } from "@/components/scanner/photo-match";
-import { photoFromFile, releasePhoto, type CapturedPhoto } from "@/lib/eye-capture";
+import type { CapturedPhoto } from "@/lib/eye-capture";
 import { photoParts, postForm, type UploadProgress } from "@/lib/eye-upload";
 import { embedEyePhoto, loadEyeEmbedder, type PhotoMatchResponse } from "@/lib/eye-photo";
 import type { Category, PhotoAnalysis, QualityProblem } from "@/lib/eye-check-types";
@@ -13,7 +14,23 @@ import { CLINICAL_REVIEW, EMPTY_SYMPTOMS, RED_FLAGS, triage, type Symptoms, type
 import { RETAKE, type QualityIssue } from "@/lib/photo-quality";
 import { coach } from "@/lib/eye-coach";
 import { cn } from "@/lib/utils";
-import { EyeCamera, type Facing } from "./eye-camera";
+import type { Facing } from "./eye-camera";
+
+// The camera and its eye-finding code load only when the camera opens, not with the questions.
+const EyeCamera = dynamic(() => import("./eye-camera").then((m) => m.EyeCamera), {
+  ssr: false,
+  loading: () => (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black text-white" role="status" aria-label="Opening the camera">
+      <Loader2 className="size-8 animate-spin" />
+    </div>
+  ),
+});
+
+function releasePhoto(photo: CapturedPhoto | null) {
+  if (!photo) return;
+  URL.revokeObjectURL(photo.url);
+  if (photo.eyeCanvas) photo.eyeCanvas.width = photo.eyeCanvas.height = 0;
+}
 import { AnnotatedPhoto, cataractSignals, ConditionCard, glaucomaVerdict, PhoneFindings, type MatchState } from "./phone-findings";
 
 type Step = "symptoms" | "camera-choice" | "camera" | "review" | "analysing" | "result";
@@ -142,9 +159,10 @@ export function EyeCheck() {
     heading?.scrollIntoView({ block: "start", behavior: "smooth" });
   }, [step]);
 
+  // The optional photo-match model only loads once there's a photo it can use.
   useEffect(() => {
-    if (step === "review") loadEyeEmbedder().catch(() => {});
-  }, [step]);
+    if (step === "review" && photo?.quality.ok && photo.eyeCanvas) loadEyeEmbedder().catch(() => {});
+  }, [step, photo]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -233,6 +251,7 @@ export function EyeCheck() {
     const attempt = ++attemptRef.current;
     setError(null);
     try {
+      const { photoFromFile } = await import("@/lib/eye-capture");
       const p = await photoFromFile(file);
       if (attempt !== attemptRef.current) return releasePhoto(p);
       releasePhoto(photo);

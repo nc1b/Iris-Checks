@@ -3,7 +3,8 @@
 import { useEffect, useRef } from "react";
 import type { CapturedPhoto } from "@/lib/eye-capture";
 import type { PhotoAnalysis } from "@/lib/eye-check-types";
-import { MEASURE_BANDS, type EyeMeasure } from "@/lib/eye-locate";
+import type { EyeMeasure } from "@/lib/eye-locate";
+import { MEASURE_BANDS } from "@/lib/measure-bands";
 import { PHOTO_THRESHOLDS } from "@/lib/eye-photo";
 import { cataractVerdict, type Finding, type Verdict } from "@/lib/cataract-verdict";
 import type { QualityReport } from "@/lib/photo-quality";

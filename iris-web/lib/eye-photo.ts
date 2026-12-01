@@ -1,5 +1,5 @@
 import type { ImageEmbedder } from "@mediapipe/tasks-vision";
-import { IMAGE_EMBEDDER_MODEL_URL, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
+import { createWithFallback, IMAGE_EMBEDDER_MODEL_URLS, MEDIAPIPE_WASM_URL } from "@/lib/mediapipe";
 import thresholds from "@/data/eye-photo-thresholds.json";
 
 export const PHOTO_LABELS = thresholds.labels as PhotoLabel[];
@@ -42,14 +42,15 @@ export function loadEyeEmbedder() {
   embedderPromise ??= (async () => {
     const vision = await import("@mediapipe/tasks-vision");
     const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-    const make = (delegate: "GPU" | "CPU") =>
+    const { model } = await createWithFallback(IMAGE_EMBEDDER_MODEL_URLS, (url, delegate) =>
       vision.ImageEmbedder.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: IMAGE_EMBEDDER_MODEL_URL, delegate },
+        baseOptions: { modelAssetPath: url, delegate },
         runningMode: "IMAGE",
         l2Normalize: true,
         quantize: false,
-      });
-    return make("GPU").catch(() => make("CPU"));
+      }),
+    );
+    return model;
   })().catch((e) => {
     embedderPromise = null;
     throw e;
