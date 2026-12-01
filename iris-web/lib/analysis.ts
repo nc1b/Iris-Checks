@@ -42,6 +42,9 @@ export type EyeSample = { pupilPx: number; irisPx: number; contrast: number };
 
 export type Sample = {
   t: number;
+  // The camera's own frame number, when known. A fast screen can process the same camera frame more than once,
+  // and a repeated frame is not a new observation of the pupil.
+  frame?: number;
   left?: EyeSample;
   right?: EyeSample;
   open: boolean;
@@ -66,7 +69,7 @@ export type Analysis = {
   ratings: Record<MetricKey, MetricStatus>;
   restingPupilMm: number | null;
   netPipr: number | null;
-  quality: { validFraction: number; meanContrast: number; ok: boolean; reasons: string[] };
+  quality: { validFraction: number; meanContrast: number; ok: boolean; reasons: string[]; timingReason: string | null };
   verdict: "typical" | "check" | "weaker" | "retake";
   eyes: { leftMm: number | null; rightMm: number | null; sizeDiffMm: number | null; sizeStatus: EyeDifferenceStatus };
 };
@@ -75,6 +78,33 @@ const FPS = 30;
 const MIN_REST_CONTRAST = 18;
 const MIN_FPS = 8;
 const MAX_REST_SPREAD = 0.1;
+
+// Reaction delay and speed are only reported when the camera actually saw the pupil around the flash: enough
+// distinct frames just before and just after it, and no long hole near the moment it starts. Otherwise the
+// curve there would be drawn by interpolation, not measured.
+export const ONSET_COVERAGE = { before: 6, after: 5, afterWindow: 0.6, gapFrom: -0.3, gapTo: 0.8, maxGap: 0.2 };
+
+export function distinctFrames(samples: Sample[]): Sample[] {
+  const seen = new Set<number>();
+  return samples.filter((s) => {
+    if (s.frame === undefined) return true;
+    if (seen.has(s.frame)) return false;
+    seen.add(s.frame);
+    return true;
+  });
+}
+
+export function onsetCoverage(times: number[], onset: number): string | null {
+  const C = ONSET_COVERAGE;
+  const before = times.filter((t) => t >= onset - 1.0 && t < onset).length;
+  const after = times.filter((t) => t >= onset && t <= onset + C.afterWindow).length;
+  const near = [onset + C.gapFrom, ...times.filter((t) => t > onset + C.gapFrom && t < onset + C.gapTo), onset + C.gapTo];
+  let gap = 0;
+  for (let i = 1; i < near.length; i++) gap = Math.max(gap, near[i] - near[i - 1]);
+  if (before < C.before || after < C.after || gap > C.maxGap)
+    return "The camera missed frames right around the flash, so the reaction delay and speed couldn't be timed. Hold the phone steady, close other apps, and try again.";
+  return null;
+}
 
 function median(values: number[]) {
   const s = values.filter(Number.isFinite).sort((a, b) => a - b);
@@ -201,7 +231,8 @@ function dropOutliers(points: { t: number; r: number }[]) {
   });
 }
 
-export function analyse(samples: Sample[], protocol: Protocol): Analysis {
+export function analyse(allSamples: Sample[], protocol: Protocol): Analysis {
+  const samples = distinctFrames(allSamples);
   const left = eyeRatios(samples, "left");
   const right = eyeRatios(samples, "right");
   const raw: { t: number; r: number }[] = [];
@@ -216,6 +247,12 @@ export function analyse(samples: Sample[], protocol: Protocol): Analysis {
     .filter((m): m is StimulusMetrics => m !== null);
 
   const main = perStimulus[0];
+  const mainOnset = protocol.stimuli[0] ? seenOnset(samples, protocol.stimuli[0]) : 0;
+  const timingReason = main ? onsetCoverage(raw.map((p) => p.t), mainOnset) : null;
+  if (main && timingReason) {
+    main.latency = null;
+    main.velocity = null;
+  }
   const metrics: Record<MetricKey, number | null> = {
     restingRatio: main ? main.baseline : null,
     amplitude: main ? main.amplitude : null,
@@ -274,7 +311,7 @@ export function analyse(samples: Sample[], protocol: Protocol): Analysis {
     ratings,
     restingPupilMm: main ? main.baseline * IRIS_DIAMETER_MM : null,
     netPipr,
-    quality: { validFraction, meanContrast, ok, reasons },
+    quality: { validFraction, meanContrast, ok, reasons, timingReason },
     verdict,
     eyes: { leftMm, rightMm, sizeDiffMm, sizeStatus: ok ? rateSizeDifference(sizeDiffMm) : "unknown" },
   };

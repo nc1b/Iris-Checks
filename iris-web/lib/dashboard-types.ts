@@ -26,6 +26,8 @@ export type ScanMetrics = {
   hazeLeft?: number;
   hazeRight?: number;
   validFraction?: number;
+  validFractionLeft?: number;
+  validFractionRight?: number;
   photoCataract?: number;
   photoConjunctivitis?: number;
   photoUveitis?: number;

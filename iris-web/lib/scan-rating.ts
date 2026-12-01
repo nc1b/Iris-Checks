@@ -49,7 +49,8 @@ export function rateCataract(m: ScanMetrics): CheckStatus {
   const t = PHOTO_THRESHOLDS.cataract;
   const photo: CheckStatus | null =
     m.photoCataract === undefined || (m.photoCataract < t && m.photoCataract >= t * 0.6) ? null : m.photoCataract >= t ? "borderline" : "typical";
-  if (!haze && !photo) return "unclear";
+  // The photo match alone can raise a concern but can't clear the lens: without a measured haze it stays unclear.
+  if (!haze) return photo === "borderline" ? "borderline" : "unclear";
   if ((haze === "borderline" || haze === "see_doctor") && photo === "borderline") return "see_doctor";
   return worse(haze ?? "typical", photo ?? "typical");
 }
@@ -74,6 +75,8 @@ const METRIC_RANGES: Record<keyof ScanMetrics, [number, number]> = {
   hazeLeft: [0, 1],
   hazeRight: [0, 1],
   validFraction: [0, 1],
+  validFractionLeft: [0, 1],
+  validFractionRight: [0, 1],
   photoCataract: [0, 1],
   photoConjunctivitis: [0, 1],
   photoUveitis: [0, 1],

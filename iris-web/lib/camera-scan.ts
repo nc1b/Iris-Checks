@@ -99,7 +99,18 @@ export type EyeRecording = {
   samples: Sample[];
   haze: number[];
   screen?: number;
+  // When the flash was actually painted, in seconds from the start of the recording. The requested times are
+  // what the protocol says; a busy phone can paint the flash later, and the response is timed from the real one.
+  flash?: { on: number | null; off: number | null };
 };
+
+export function recordedProtocol(rec: EyeRecording): Protocol {
+  const stim = EYE_PROTOCOL.stimuli[0];
+  const on = rec.flash?.on;
+  if (on === null || on === undefined || !Number.isFinite(on)) return EYE_PROTOCOL;
+  const off = rec.flash?.off ?? on + (stim.offset - stim.onset);
+  return { ...EYE_PROTOCOL, stimuli: [{ ...stim, onset: on, offset: Math.max(on + 0.1, off) }] };
+}
 
 const MIN_SAMPLE_CONTRAST = 8;
 
@@ -265,10 +276,13 @@ export class LineUpHold {
 
 export type RecordingState = { start: number; eye: PersonEye; rec: EyeRecording };
 
-export function recordFrame(state: RecordingState, t: number, target: EyeReading | null, side: ImageSide) {
-  const stim = EYE_PROTOCOL.stimuli.find((s) => t >= s.onset && t < s.offset);
+// `lit` is whether the flash was on screen when this frame was captured, from the flash scheduler. Without it the
+// requested protocol times are used. `frame` is the camera's frame number, so a repeated frame isn't counted twice.
+export function recordFrame(state: RecordingState, t: number, target: EyeReading | null, side: ImageSide, frame?: number, lit?: boolean) {
+  const stim = lit ?? EYE_PROTOCOL.stimuli.some((s) => t >= s.onset && t < s.offset);
   const open = (target?.ear ?? 0) > OPEN_EAR;
   const sample: Sample = { t, open };
+  if (frame !== undefined) sample.frame = frame;
   if (target && Number.isFinite(target.pupilR) && target.contrast >= MIN_SAMPLE_CONTRAST)
     sample[side] = { pupilPx: target.pupilR, irisPx: target.irisFitted ? target.irisR : NaN, contrast: target.contrast };
   if (target && open) sample.light = target.light;
@@ -303,7 +317,7 @@ const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
 
 export function analyseEye(rec: EyeRecording | null): EyeResult | null {
   if (!rec || rec.samples.length === 0) return null;
-  const analysis = analyse(rec.samples, EYE_PROTOCOL);
+  const analysis = analyse(rec.samples, recordedProtocol(rec));
   const haze = rec.haze.length >= MIN_HAZE_FRAMES ? median(rec.haze) : null;
   // A grey pupil (a cloudy lens) hides its own edge, so its reaction to the flash can't be timed reliably and
   // would make a healthy eye look weaker than the other. Its reflex numbers are left out; the haze still counts.
@@ -319,7 +333,7 @@ export function analyseEye(rec: EyeRecording | null): EyeResult | null {
 
 export function lightCheck(rec: EyeRecording | null): "dark" | "weak-flash" | "ok" | null {
   if (!rec) return null;
-  const stim = EYE_PROTOCOL.stimuli[0];
+  const stim = recordedProtocol(rec).stimuli[0];
   const rest = median(rec.samples.filter((s) => s.light !== undefined && s.t < stim.onset).map((s) => s.light!));
   const lit = median(rec.samples.filter((s) => s.light !== undefined && s.t >= stim.onset + 0.1 && s.t < stim.offset).map((s) => s.light!));
   if (rest === null || lit === null) return null;
@@ -367,9 +381,13 @@ export function combineEyes(recordings: Record<PersonEye, EyeRecording | null>):
   set("hazeLeft", eyes.left?.haze, 3);
   set("hazeRight", eyes.right?.haze, 3);
 
+  // validFraction is the capture quality of the eyes the reflex numbers came from; each eye's own quality is kept
+  // too, so one well-tracked eye doesn't make a scan look fully captured.
   const scanned = usable.length ? usable : EYE_ORDER.map((e) => eyes[e]).filter((e): e is EyeResult => !!e);
   const fractions = scanned.map((e) => e.analysis.quality.validFraction);
   set("validFraction", fractions.length ? Math.min(...fractions) : null, 2);
+  set("validFractionLeft", eyes.left?.analysis.quality.validFraction, 2);
+  set("validFractionRight", eyes.right?.analysis.quality.validFraction, 2);
 
   const warnings: string[] = [];
   for (const eye of EYE_ORDER) {
@@ -382,6 +400,10 @@ export function combineEyes(recordings: Record<PersonEye, EyeRecording | null>):
         `Your ${eye} eye: ${reasons[0] ?? "Iris couldn't track the pupil clearly through the flash."} Hold the phone close and steady, in a dimmer room, and try not to blink.`,
       );
     }
+  }
+  for (const eye of EYE_ORDER) {
+    const reason = eyes[eye]?.usable ? eyes[eye]!.analysis.quality.timingReason : null;
+    if (reason) warnings.push(`Your ${eye} eye: ${reason}`);
   }
   for (const eye of EYE_ORDER) {
     const light = lightCheck(recordings[eye]);
