@@ -26,6 +26,11 @@ const nextConfig: NextConfig = {
         ],
       },
       {
+        // The camera-free demo must never be able to use the camera, whatever runs on the page.
+        source: "/demo",
+        headers: [{ key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=()" }],
+      },
+      {
         source: "/api/:path*",
         headers: [{ key: "Cache-Control", value: "no-store" }],
       },

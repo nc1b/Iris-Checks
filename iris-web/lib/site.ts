@@ -13,6 +13,7 @@ export const PUBLIC_PAGES: { path: string; priority: number; changeFrequency: "w
   { path: "/cookies", priority: 0.2, changeFrequency: "yearly" },
   { path: "/accessibility", priority: 0.2, changeFrequency: "yearly" },
   { path: "/scan", priority: 0.4, changeFrequency: "monthly" },
+  { path: "/demo", priority: 0.4, changeFrequency: "monthly" },
 ];
 
 export const CONTENT_UPDATED = "2026-12-01";

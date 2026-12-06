@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { BookOpen, ShieldCheck, Smartphone, Users } from "lucide-react";
+import { BookOpen, FlaskConical, ShieldCheck, Smartphone, Users } from "lucide-react";
 import TestimonialsBlock from "@/components/ui/testimonials-2";
 import { HeroSection } from "@/components/blocks/hero-section-6";
 import { TrailerSection } from "@/components/blocks/trailer-section";
@@ -69,6 +69,21 @@ export default function Home() {
               </Reveal>
             ))}
           </div>
+          <Reveal>
+            <div className="mt-10 flex flex-col gap-4 rounded-2xl border border-dashed p-6 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="font-semibold">Try the camera-free demo</h3>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Step through the result flow with synthetic sample data, including an inconclusive example. No camera, no flash, nothing uploaded.
+                </p>
+              </div>
+              <Button asChild variant="outline" className="shrink-0">
+                <Link href="/demo">
+                  <FlaskConical className="mr-2 size-4" aria-hidden /> Open the demo
+                </Link>
+              </Button>
+            </div>
+          </Reveal>
         </div>
       </section>
 
