@@ -1,0 +1,44 @@
+# Supabase's free plan pauses a project after a week without enough activity, which takes the dashboard offline.
+# Vercel Cron already calls /api/health once a day (see iris-web/vercel.json); this is a second, independent
+# keep-alive that does the same small read straight against the database three times a week.
+#
+# Needs three repository secrets (Settings > Secrets and variables > Actions):
+#   SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, IRIS_DB_SECRET  (the same values as the Vercel project)
+name: Keep Supabase awake
+
+on:
+  schedule:
+    - cron: "23 14 * * 1,3,5" # Mon, Wed, Fri at 14:23 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping the Iris database
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          IRIS_DB_SECRET: ${{ secrets.IRIS_DB_SECRET }}
+        run: |
+          for name in SUPABASE_URL SUPABASE_PUBLISHABLE_KEY IRIS_DB_SECRET; do
+            if [ -z "${!name}" ]; then echo "::error::Repository secret $name is not set"; exit 1; fi
+          done
+          # Same read as db.ping() in iris-web/lib/server/db.ts: one nearest-neighbour lookup.
+          embedding="[$(printf '0.01,%.0s' $(seq 1279))0.01]"
+          body=$(jq -n --arg s "$IRIS_DB_SECRET" --arg e "$embedding" '{p_secret: $s, p_embedding: $e, p_k: 1}')
+          for attempt in 1 2 3; do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 \
+              -X POST "${SUPABASE_URL%/}/rest/v1/rpc/iris_match_eye" \
+              -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \
+              -H "Content-Type: application/json" \
+              --data "$body") || status=000
+            echo "Attempt $attempt: HTTP $status"
+            if [ "$status" = 200 ]; then exit 0; fi
+            sleep 20
+          done
+          echo "::error::The database did not answer. If the project is paused, restore it from the Supabase dashboard."
+          exit 1
